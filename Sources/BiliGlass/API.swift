@@ -1,5 +1,6 @@
 import BiliModels
 import BiliNetworking
+import CoreFoundation
 import CryptoKit
 import Foundation
 import Security
@@ -31,20 +32,58 @@ struct Video: Identifiable, Codable, Hashable {
     return videos.filter { seen.insert($0.id).inserted }
   }
   static func parse(_ j: [String: Any]) -> Video? {
+    parse(j, fallbackOwner: [:])
+  }
+  static func parse(_ j: [String: Any], fallbackOwner: [String: Any]) -> Video? {
     guard let bvid = j["bvid"] as? String, bvid.hasPrefix("BV") else { return nil }
     let owner = j["owner"] as? [String: Any] ?? j["author"] as? [String: Any] ?? [:]
+    var name = owner["name"] as? String ?? j["author"] as? String ?? ""
+    var mid = CreatorIdentity.number(owner["mid"] ?? j["mid"])
+    let fallbackName = fallbackOwner["name"] as? String ?? ""
+    let fallbackMID = CreatorIdentity.number(fallbackOwner["mid"])
+    if name.isEmpty && (mid == nil || mid == fallbackMID) { name = fallbackName }
+    if mid == nil && (name.isEmpty || name == fallbackName) { mid = fallbackMID }
     let stat = j["stat"] as? [String: Any] ?? [:]
-    let raw = j["duration"] as? String ?? j["length"] as? String ?? "0"
+    let raw = j["duration"] as? String ?? j["length"] as? String ?? j["duration_text"] as? String ?? "0"
     let seconds = raw.split(separator: ":").reduce(0) { $0 * 60 + (Int($1) ?? 0) }
     return Video(
       bvid: bvid, title: cleanTitle(j["title"] as? String ?? "视频"),
       cover: j["pic"] as? String ?? j["cover"] as? String ?? "",
-      author: owner["name"] as? String ?? j["author"] as? String ?? "",
+      author: name,
       duration: j["duration"] as? Int ?? seconds,
-      views: stat["view"] as? Int ?? j["play"] as? Int ?? 0,
+      views: viewCount(stat["view"]) ?? viewCount(stat["play"]) ?? viewCount(j["play"]) ?? 0,
       publishedAt: ((j["pubdate"] as? NSNumber)?.doubleValue ?? (j["created"] as? NSNumber)?.doubleValue).flatMap { $0 > 0 && $0.isFinite ? Date(timeIntervalSince1970: $0) : nil },
-      aid: j["aid"] as? Int ?? j["id"] as? Int, ownerID: owner["mid"] as? Int, progress: j["progress"] as? Int,
+      aid: j["aid"] as? Int ?? j["id"] as? Int, ownerID: mid, progress: j["progress"] as? Int,
       recommendationTrackID: j["track_id"] as? String ?? j["trackid"] as? String)
+  }
+
+  private static func viewCount(_ value: Any?) -> Int? {
+    if let number = value as? NSNumber {
+      guard CFGetTypeID(number) != CFBooleanGetTypeID(), let count = Int(exactly: number), count >= 0 else { return nil }
+      return count
+    }
+    guard let raw = value as? String else { return nil }
+    var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    if let count = Int(text) { return count >= 0 ? count : nil }
+    guard text.utf8.count <= 64 else { return nil }
+    if text.last == "+" { text.removeLast() }
+    let unit: Decimal
+    switch text.last {
+    case "万", "萬":
+      unit = 10_000
+      text.removeLast()
+    case "亿", "億":
+      unit = 100_000_000
+      text.removeLast()
+    default: unit = 1
+    }
+    text = text.replacingOccurrences(of: "，", with: ",")
+    guard text.range(of: #"^(?:[0-9]+|[0-9]{1,3}(?:,[0-9]{3})+)(?:\.[0-9]+)?$"#, options: .regularExpression) != nil,
+      let number = Decimal(string: text.replacingOccurrences(of: ",", with: ""), locale: Locale(identifier: "en_US_POSIX"))
+    else { return nil }
+    let scaled = number * unit
+    guard scaled <= Decimal(Int.max) else { return nil }
+    return NSDecimalNumber(decimal: scaled).intValue
   }
 }
 struct Page: Identifiable {
@@ -269,13 +308,21 @@ final class Vault {
     var params = query
     if signed {
       if wbiKey == nil { _ = try await nav() }
-      if let key = wbiKey { params = Self.sign(params, key: key) }
+      if let key = wbiKey {
+        params = Self.sign(params, key: key)
+        // WBI strips punctuation for the digest. The search keyword itself is literal.
+        if path == "/x/web-interface/wbi/search/type" { params["keyword"] = query["keyword"] }
+      }
     }
     let host =
       path.hasPrefix("/x/passport") ? "https://passport.bilibili.com" : (path.hasPrefix("/xlive/") || path.hasPrefix("/room/v1/Room/") || path.hasPrefix("/live_user/")) ? "https://api.live.bilibili.com" : "https://api.bilibili.com"
     var u = URLComponents(string: host + path)!
     u.queryItems = params.sorted { $0.key < $1.key }.map {
       URLQueryItem(name: $0.key, value: $0.value)
+    }
+    // Form-style query decoders on the service treat an unescaped plus as a space.
+    if u.percentEncodedQuery?.contains("+") == true {
+      u.percentEncodedQuery = u.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
     }
     var req = URLRequest(url: u.url!)
     req.setValue("application/json", forHTTPHeaderField: "Accept")
@@ -427,7 +474,7 @@ final class Vault {
     }
     guard loggedIn else { return nil }
     return Account(
-      name: data["uname"] as? String ?? "已登录", mid: data["mid"] as? Int ?? 0,
+      name: data["uname"] as? String ?? "已登录", mid: CreatorIdentity.number(data["mid"]) ?? 0,
       face: data["face"] as? String ?? "")
   }
   func popular(page: Int) async throws -> [Video] {
@@ -453,7 +500,7 @@ final class Vault {
       pages: (d["pages"] as? [[String: Any]] ?? []).compactMap { p in
         guard let cid = p["cid"] as? Int else { return nil }
         return Page(id: cid, title: p["part"] as? String ?? "正片", number: p["page"] as? Int ?? 1, duration: p["duration"] as? Int ?? 0)
-      }, aid: d["aid"] as? Int ?? 0, ownerID: (d["owner"] as? [String: Any])?["mid"] as? Int ?? 0,
+      }, aid: d["aid"] as? Int ?? 0, ownerID: video.ownerID ?? 0,
       ownerFace: (d["owner"] as? [String: Any])?["face"] as? String ?? "",
       copyright: d["copyright"] as? Int ?? 1,
       counts: VideoCounts(d["stat"] as? [String: Any] ?? [:]), collection: VideoCollection.parse(d["ugc_season"]))

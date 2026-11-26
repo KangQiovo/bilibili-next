@@ -54,7 +54,7 @@ private actor CatalogGate {
     let second = api(defaults)
     defer { second.session.invalidateAndCancel() }
     let detail = try await second.detail("BV1xx411c7mD")
-    #expect(detail.video.title == "测试剧集 · 1 · 第一集")
+    #expect(detail.video.title == "测试剧集 | 1 | 第一集")
     #expect(detail.pages.first?.id == 100)
     #expect(detail.collection?.items.first?.bvid == detail.video.bvid)
     do {
@@ -101,6 +101,20 @@ private actor CatalogGate {
       "section": [["episodes": [row]]]])
     #expect(season.episodes.count == 1)
     #expect(season.episodes.first?.video.duration == 120)
+  }
+
+  @Test func editorialArtworkKeepsThePortraitCoverAndUsesEpisodeArtForTheHero() throws {
+    let row: [String: Any] = [
+      "season_id": 42, "title": "剧集", "cover": "portrait.jpg",
+      "subTitle": "简介", "first_ep": ["cover": "wide.jpg"]
+    ]
+    let item = try #require(CatalogItem.parse(row, live: false))
+    #expect(item.cover == "portrait.jpg")
+    #expect(item.preferredWideCover == "wide.jpg")
+    #expect(item.summary == "简介")
+    var fallback = row
+    fallback["first_ep"] = ["cover": ""]
+    #expect(CatalogItem.parse(fallback, live: false)?.preferredWideCover == "portrait.jpg")
   }
 
   @Test func livePlaybackSelectsHLSAndValidatesEveryCDNCandidate() throws {

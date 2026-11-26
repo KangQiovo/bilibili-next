@@ -3,6 +3,21 @@ import Testing
 @testable import BiliGlass
 
 struct FeedbackPreferenceTests {
+  @Test func feedPullPreferencePreservesExplicitChoiceAndOlderArchives() throws {
+    let domain = "feed-pull-migration-\(UUID().uuidString)"
+    let defaults = try #require(UserDefaults(suiteName: domain))
+    defer { defaults.removePersistentDomain(forName: domain) }
+    #expect(SettingsTransfer.snapshot(defaults).switches["homePullToRefresh"] == true)
+    defaults.set(false, forKey: "homePullToRefresh")
+    let archive = try JSONEncoder().encode(SettingsTransfer.snapshot(defaults))
+    defaults.removePersistentDomain(forName: domain)
+    try JSONDecoder().decode(SettingsTransfer.self, from: archive).apply(defaults)
+    #expect(defaults.object(forKey: "homePullToRefresh") as? Bool == false)
+    let older = Data(#"{"schema":1,"switches":{},"strings":{}}"#.utf8)
+    try JSONDecoder().decode(SettingsTransfer.self, from: older).apply(defaults)
+    #expect(defaults.object(forKey: "homePullToRefresh") as? Bool == false)
+  }
+
   @Test func importedSettingsCannotChangeSessionOrWatchHistory() throws {
     let name = "settings-transfer-\(UUID().uuidString)"
     let defaults = try #require(UserDefaults(suiteName: name))
@@ -17,6 +32,31 @@ struct FeedbackPreferenceTests {
     #expect(defaults.object(forKey: "glassStyle") == nil)
     #expect(defaults.object(forKey: "SESSDATA") == nil)
     #expect(defaults.data(forKey: "history") == Data([0x01]))
+  }
+
+  @Test func settingsTransferPreservesDuoLayoutAndReadsOlderExports() throws {
+    let name = "settings-transfer-duo-\(UUID().uuidString)"
+    let defaults = try #require(UserDefaults(suiteName: name))
+    defer { defaults.removePersistentDomain(forName: name) }
+    defaults.set("top", forKey: DuoBarPage.playback.rawValue)
+    defaults.set("side", forKey: DuoBarPage.other.rawValue)
+    defaults.set(false, forKey: "seatVideoReflectionEnabled")
+    defaults.set(false, forKey: "displayCreatorUID")
+    defaults.set(2, forKey: "mobileHomeColumns")
+    let archive = try JSONEncoder().encode(SettingsTransfer.snapshot(defaults))
+    defaults.removePersistentDomain(forName: name)
+    try JSONDecoder().decode(SettingsTransfer.self, from: archive).apply(defaults)
+    #expect(defaults.string(forKey: DuoBarPage.playback.rawValue) == "top")
+    #expect(defaults.string(forKey: DuoBarPage.other.rawValue) == "side")
+    #expect(defaults.object(forKey: "seatVideoReflectionEnabled") as? Bool == false)
+    #expect(defaults.object(forKey: "displayCreatorUID") as? Bool == false)
+    #expect(defaults.double(forKey: "feedCardWidth") == AdaptiveFeedLayout.migratedWidth(columns: 2))
+    let legacy = Data(#"{"schema":1,"switches":{},"strings":{"appearance":"light"}}"#.utf8)
+    try JSONDecoder().decode(SettingsTransfer.self, from: legacy).apply(defaults)
+    try SettingsTransfer(switches: [:], strings: [DuoBarPage.playback.rawValue: "invalid"], feedCardWidth: -2).apply(defaults)
+    #expect(defaults.string(forKey: "appearance") == "light")
+    #expect(defaults.string(forKey: DuoBarPage.playback.rawValue) == "top")
+    #expect(defaults.double(forKey: "feedCardWidth") == AdaptiveFeedLayout.migratedWidth(columns: 2))
   }
 
   @Test func recommendationKeywordsMatchTitleAndAuthorWithMixedSeparators() {
@@ -36,7 +76,7 @@ struct PlaybackSequenceTests {
       collection: VideoCollection(title: "合集", items: [.init(bvid: "A", cid: 1, title: "A"), .init(bvid: "B", cid: 3, title: "B")]))
   }
   @Test func partsRemainDistinctFromCollection() {
-    #expect(PlaybackSequence.parts(detail).map(\.title) == ["P1 · 第一部分", "P2 · 第二部分"])
+    #expect(PlaybackSequence.parts(detail).map(\.title) == ["P1 | 第一部分", "P2 | 第二部分"])
     #expect(PlaybackSequence.next(detail: detail, cid: 1, queue: [], parts: true, collection: false)?.cid == 2)
     #expect(PlaybackSequence.next(detail: detail, cid: 1, queue: [], parts: false, collection: true) == nil)
     #expect(PlaybackSequence.next(detail: detail, cid: 2, queue: [], parts: true, collection: false) == nil)

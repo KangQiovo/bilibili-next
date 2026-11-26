@@ -93,11 +93,12 @@ struct MobileTabletRoot: View {
   var body: some View {
     GeometryReader { geometry in
       let expanded = geometry.size.width >= 900 && !textSize.isAccessibilitySize
+      let immersive = playing && store.playerNavigation.current?.isImmersive == true
       let sidebarVisible = expanded && !sidebarCollapsed && !playing
       HStack(alignment: .top, spacing: sidebarVisible ? 20 : 0) {
         if sidebarVisible { sidebar.frame(width: 224) }
         VStack(spacing: 16) {
-          topbar(expanded: expanded)
+          if !immersive { topbar(expanded: expanded) }
           ZStack {
             // Destination-based links keep an implicit stack that an empty
             // NavigationPath cannot clear. A sidebar action replaces the whole
@@ -109,7 +110,7 @@ struct MobileTabletRoot: View {
           }
           .interfaceAnimation(playing).interfaceAnimation(navigationRevision)
           .frame(maxWidth: .infinity, maxHeight: .infinity)
-          .clipShape(.rect(cornerRadius: AppMetrics.panelRadius))
+          .clipShape(.rect(cornerRadius: immersive ? 0 : AppMetrics.panelRadius))
           .overlay(alignment: .bottomTrailing) {
             ZStack(alignment: .bottomTrailing) {
               if store.isPlaybackOpen && !store.showPlayer {
@@ -121,7 +122,7 @@ struct MobileTabletRoot: View {
             }.interfaceAnimation(store.isPlaybackOpen && !store.showPlayer)
           }
         }.frame(maxWidth: .infinity, maxHeight: .infinity)
-      }.padding(expanded ? 20 : 12)
+      }.padding(immersive ? 0 : expanded ? 20 : 12)
         .background(backdrop.ignoresSafeArea())
         .sheet(
           isPresented: $showingSidebar,
@@ -140,6 +141,9 @@ struct MobileTabletRoot: View {
           }.presentationDetents([.large])
         }
     }
+    // Keep the full column height while the player manages keyboard clearance
+    // inside its information pane. A keyboard is not a system window resize.
+    .ignoresSafeArea(.keyboard, edges: playing && store.playerNavigation.showsVideoPage ? .bottom : [])
     .onChange(of: playing) { _, visible in
       if !visible { store.playback.saveCurrentProgress() }
     }
@@ -236,7 +240,8 @@ struct MobileTabletRoot: View {
   private func navigationRows(_ items: [TabletDestination]) -> some View {
       ForEach(items) { item in
         Button {
-          select(item)
+          let entry = navigation.preferences.regionEntryPage
+          select(item == .regions ? TabletDestination(rawValue: entry.title) ?? .regions : item)
         } label: {
           HStack(spacing: 10) {
             Image(systemName: item.symbol).frame(width: 20)
@@ -269,9 +274,9 @@ struct MobileTabletRoot: View {
       HStack(spacing: 8) {
         Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
         TextField("搜索视频或粘贴 BV 号", text: $search)
-          .focused($searchFocused)
           .submitLabel(.search).autocorrectionDisabled().textInputAutocapitalization(.never)
           .onSubmit { submitSearch() }.accessibilityIdentifier("tablet-search")
+          .keyboardDismissButton("tablet-search", focus: $searchFocused)
       }.padding(.horizontal, 14).frame(minHeight: 44)
         .background(.thinMaterial, in: .capsule).frame(maxWidth: 520)
       Spacer(minLength: 0)
@@ -286,12 +291,10 @@ struct MobileTabletRoot: View {
 
   @ViewBuilder private var destination: some View {
     switch selection {
-    case .recommend: MobileHome(store: store, destination: 0)
-    case .popular: MobileHome(store: store, destination: 1)
-    case .regions: MobileHome(store: store, destination: 2)
-    case .live: CatalogPage(store: store, kind: .live)
-    case .bangumi: CatalogPage(store: store, kind: .bangumi)
-    case .cinema: CatalogPage(store: store, kind: .cinema)
+    case .recommend, .popular, .regions, .live, .bangumi, .cinema:
+      MobileHome(store: store, destination: StartPage.allCases.first { $0.title == selection.rawValue }) { page in
+        if let target = TabletDestination(rawValue: page.title) { select(target) }
+      }
     case .dynamic: MobileDynamics(store: store)
     case .messages: MobileInbox(store: store)
     case .history: MobileHistory(store: store)

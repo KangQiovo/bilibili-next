@@ -14,6 +14,9 @@ actor ThumbnailCache {
       directory: FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
         .appendingPathComponent("BiliGlass/Thumbnails", isDirectory: true))
     let c = URLSessionConfiguration.default
+    #if DEBUG && os(iOS)
+    if MobileUIFixture.richDynamicsEnabled || MobileUIFixture.colorCoverTest { c.protocolClasses = [MobileUIFixture.self] }
+    #endif
     c.urlCache = cache
     c.httpCookieStorage = nil
     c.timeoutIntervalForRequest = 20
@@ -74,13 +77,15 @@ actor ThumbnailCache {
       return image
     }.value
   }
-  func trimMemory() {
+  func trimMemory() async {
+    await EmotePlayback.shared.reset()
     decoded.removeAllObjects()
   }
-  func clear() {
+  func clear() async {
     generation = UUID()
     inFlight.values.forEach { $0.cancel() }; inFlight.removeAll()
     decoded.removeAllObjects()
     cache.removeAllCachedResponses()
+    await EmotePlayback.shared.reset()
   }
 }

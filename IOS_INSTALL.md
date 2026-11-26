@@ -1,14 +1,20 @@
-# iOS / iPadOS 安装
+# iOS 安装
 
-本次手机安装包为 **0.1.9 开发预览（build 14）**，对应 [v1.1.11 发布页](https://github.com/wzk112/Bilibili-NEXT/releases/tag/v1.1.11)。可用文件以页面 Assets 为准。支持 iPhone / iPad，最低 iOS / iPadOS 26，真机架构 arm64。
+本指南适用于 **Bilibili NEXT 二改版 0.2.0（build 20）**。设备包使用 Xcode 27.1、iPhoneOS 27.1 SDK 构建，适用于 arm64 设备，最低系统版本为 iOS 26.0。Duo 座椅控制台使用 iOS 27.1 的系统折痕信息。上游 v1.1.12 携带的 iOS IPA 内部版本为 0.1.9（build 14）。[上游发行记录](https://github.com/wzk112/Bilibili-NEXT/releases/tag/v1.1.12) | [本版发行说明](RELEASE_NOTES.md)
 
-## 0.1.5 的导入兼容调整
+## 安装前校验
 
-针对 #7 截图中的“兼容解压已完成但未得到可用的浅层主包”，新打包流程统一使用 `Payload/BilibiliNEXT.app/Info.plist` 和不带空格的 `BilibiliNEXT` 可执行文件，将主配置转换为 XML，并排除 ZIP 的额外平台属性。显示名称仍为 Bilibili NEXT，Bundle ID 保持一致。`validate-ipa.py --portable` 会校验这些条件。公开下载是否已有该修复，以 Release 版本为准；尚未取得报告者签名工具的复测，不能认定其个案已经完全解决。
+从本版发布页的 **Assets** 下载 `Bilibili-NEXT-0.2.0-build20.ipa` 和 `SHA256SUMS.txt`，放入同一目录。在 Mac 的终端进入该目录并执行以下命令，成功时会显示 IPA 文件名和 `OK`。[0.2.0 发布页](https://github.com/KangQiovo/bilibili-next/releases/tag/v0.2.0)
 
-## 下载 IPA 自行签名
+```sh
+shasum -a 256 -c SHA256SUMS.txt
+```
 
-1. 下载 `Bilibili-NEXT-0.1.9-iOS-self-sign.ipa`。文件名中的 `self-sign` 表示需要自行签名，不能直接点击安装。包内只有不含个人证书的临时签名结构，不是有效的设备安装签名。
+这个 Release 包的架构为 `arm64`，包内标识为 `com.wzk112.BilibiliNEXT.iOS`。打包脚本使用无证书的临时签封并校验包结构。普通设备安装还需要自己的有效签名及相匹配的描述文件。
+
+## 在设备上安装
+
+1. 在签名工具中选择已校验的 `Bilibili-NEXT-0.2.0-build20.ipa`。包内使用无证书的临时签封，安装前需要重签。
 2. 使用自己的 Apple Account / 开发者证书，以及与设备和 Bundle ID 匹配的描述文件，在所选签名工具中完成签名并安装。发布包不包含作者的证书、描述文件或账号数据。
 3. 如果使用开发签名，按设备提示启用开发者模式、信任开发者。签名的有效期、设备限制、续签与安装方式取决于自己的账号及所用工具。
 4. 打开应用，用哔哩哔哩 App 扫码并确认登录。保存二维码后切换到官方 App 扫码，返回时会继续查询同一个二维码。升级后如果提示缺少客户端互动授权，重新扫码一次即可；取消扫码保留现有登录。
@@ -19,8 +25,8 @@
 
 ## 提示“IPA 不完整”或无法安装
 
-- 从 Release 的 **Assets** 下载 `.ipa`，不要下载源码 ZIP、网页或尚未完成的下载文件，也不要只修改它们的后缀名。
-- 核对同一 Release 的 `Bilibili-NEXT-1.1.11-SHA256SUMS.txt`。Mac 可执行 `shasum -a 256 文件名.ipa`；Windows PowerShell 可执行 `Get-FileHash 文件名.ipa -Algorithm SHA256`。不一致时重新下载。
+- 确认选中发布页下载的 `.ipa` 文件。
+- 核对本地 IPA 目录的 `SHA256SUMS.txt`。Mac 可执行 `shasum -a 256 文件名.ipa`；Windows PowerShell 可执行 `Get-FileHash 文件名.ipa -Algorithm SHA256`。不一致时重新下载。
 - 校验一致后仍报错，请提供签名工具名称与版本、iOS 版本、失败阶段（导入、签名或安装）和完整错误截图。不要提供 Apple Account 密码、私钥、证书密码或描述文件。
 - “无法验证完整性”也可能发生在签名或安装阶段；仅凭这句提示不能判断 ZIP 是否损坏。核实自己的证书、描述文件、设备及 Bundle ID 是否匹配，避免删除旧应用后丢失数据。
 
@@ -28,13 +34,13 @@
 
 ## 从源码构建并安装
 
-需要 macOS、Xcode 27+ 和自己的 Apple Account；必须克隆整个仓库，iOS 工程引用共享源码与本地 Vendor。
+Duo R1 需要 macOS、Xcode 27.1 或更新版本及 iOS 27.1 或更新 SDK。请克隆整个仓库，iOS 工程引用共享源码与本地 Vendor。使用个人开发签名安装到真机时需要自己的 Apple Account。
 
 1. 用 Xcode 打开 `Apps/iOS/BilibiliNEXT.xcodeproj`，选择 `BilibiliNEXT` Scheme。
 2. 在 Signing & Capabilities 中选择自己的 Team，并设置该团队可用的 Bundle Identifier。
-3. 连接并选择 iPhone / iPad，按 Xcode 提示完成签名、安装和开发者模式设置。
+3. 连接设备并在 Xcode 中选中它，按 Xcode 提示完成签名、安装和开发者模式设置。
 
-也可以使用脚本：
+在仓库根目录可以使用以下脚本。
 
 ```sh
 # 开发真机构建，填写自己的团队与设备
@@ -44,13 +50,17 @@ IOS_PLATFORM=device DEVELOPMENT_TEAM=YOUR_TEAM IOS_DEVICE_ID=YOUR_UDID Scripts/b
 OUTPUT_DIR="$PWD/.build/release-assets" Scripts/package-ios.sh
 
 # 检查打包结构、主程序和临时签名
-python3 Scripts/validate-ipa.py .build/release-assets/Bilibili-NEXT-0.1.9-iOS-self-sign.ipa
+python3 Scripts/validate-ipa.py .build/release-assets/Bilibili-NEXT-0.2.0-iOS-self-sign.ipa
 ```
 
 脚本在 `.build/ios-package.*` 保留归档与日志，默认不上传；0.1.5 起 IPA 只包含 `Payload/BilibiliNEXT.app`。打包后自动检查 ZIP 完整性、主程序、设备架构、资源和临时签名。不代表所有第三方签名工具都已实测。
 
+## 0.1.5 的导入兼容调整
+
+针对 #7 截图中的“兼容解压已完成但未得到可用的浅层主包”，新打包流程统一使用 `Payload/BilibiliNEXT.app/Info.plist` 和不带空格的 `BilibiliNEXT` 可执行文件，将主配置转换为 XML，并排除 ZIP 的额外平台属性。显示名称仍为 Bilibili NEXT，Bundle ID 保持一致。`validate-ipa.py --portable` 会校验这些条件。公开下载是否已有该修复，以 Release 版本为准；尚未取得报告者签名工具的复测，不能认定其个案已经完全解决。
+
 ## 当前范围
 
-这是开发预览版，手机端功能尚未完全对齐 Mac。真实服务端互动受账号和平台规则影响；后台下载、iPad 多窗口生命周期、画中画恢复和复杂高级弹幕仍有验证缺口。详细已实现功能、实机记录和限制见 [IOS_STATUS.md](IOS_STATUS.md)。
+真实服务端互动受账号和平台规则影响；后台下载、iPad 多窗口生命周期、画中画恢复和复杂高级弹幕仍有验证缺口。详细已实现功能、实机记录和限制见 [IOS_STATUS.md](IOS_STATUS.md)。
 
 项目面向个人学习研究，与哔哩哔哩官方无任何关联。源码保留 MIT 许可，第三方声明见 [THIRD_PARTY.md](THIRD_PARTY.md)。

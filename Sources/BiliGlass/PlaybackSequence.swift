@@ -5,7 +5,7 @@ enum PlaybackSequence {
     guard let detail, detail.pages.count > 1 else { return [] }
     return detail.pages.enumerated().map {
       PlaybackQueueItem(bvid: detail.video.bvid, cid: $0.element.id,
-        title: "P\($0.offset + 1) · \($0.element.title)")
+        title: "P\($0.offset + 1) | \($0.element.title)")
     }
   }
   static func next(detail: Detail?, cid: Int, queue: [PlaybackQueueItem],

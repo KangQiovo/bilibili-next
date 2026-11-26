@@ -18,8 +18,13 @@ struct DynamicEntry: Identifiable {
   let author: String
   let face: String
   let date: String
-  let text: String
-  let original: String
+  let prose: DynamicProse
+  let quotation: QuotedPost?
+  var text: String { prose.copyText }
+  var original: String {
+    guard let quotation, !quotation.prose.isEmpty else { return "" }
+    return "@" + quotation.name + "\n" + quotation.prose.copyText
+  }
   let pictures: [String]
   let video: Video?
   let commentID: Int
@@ -38,14 +43,9 @@ struct DynamicEntry: Identifiable {
     let original = raw["orig"] as? [String: Any] ?? [:]
     let originalModules = original["modules"] as? [String: Any] ?? [:]
     let originalBody = originalModules["module_dynamic"] as? [String: Any] ?? [:]
-    let originalAuthor = originalModules["module_author"] as? [String: Any] ?? [:]
-    let originalText = (originalBody["desc"] as? [String: Any])?["text"] as? String ?? ""
-    let major = body["major"] as? [String: Any] ?? originalBody["major"] as? [String: Any] ?? [:]
+    let originalMajor = originalBody["major"] as? [String: Any] ?? [:]
+    let major = body["major"] as? [String: Any] ?? originalMajor
     let opus = major["opus"] as? [String: Any] ?? [:]
-    let summary = opus["summary"] as? [String: Any] ?? [:]
-    let text =
-      (body["desc"] as? [String: Any])?["text"] as? String ?? summary["text"] as? String ?? opus[
-        "title"] as? String ?? ""
     let draw = major["draw"] as? [String: Any] ?? [:]
     let pictures =
       (draw["items"] as? [[String: Any]] ?? []).compactMap { $0["src"] as? String }
@@ -53,24 +53,18 @@ struct DynamicEntry: Identifiable {
     let basic = raw["basic"] as? [String: Any] ?? [:]
     let stats = modules["module_stat"] as? [String: Any] ?? [:]
     let likes = stats["like"] as? [String: Any] ?? [:]
-    var video: Video?
-    if let archive = major["archive"] as? [String: Any], let bvid = archive["bvid"] as? String {
-      let duration = (archive["duration_text"] as? String ?? "0").split(separator: ":").reduce(0) {
-        $0 * 60 + (Int($1) ?? 0)
-      }
-      let stat = archive["stat"] as? [String: Any] ?? [:]
-      let views = stat["play"] as? Int ?? 0
-      video = Video(
-        bvid: bvid, title: archive["title"] as? String ?? "视频",
-        cover: archive["cover"] as? String ?? "",
-        author: author["name"] as? String ?? "", duration: duration, views: views)
+    let isForward = !original.isEmpty || raw["type"] as? String == "DYNAMIC_TYPE_FORWARD"
+    let video = (major["archive"] as? [String: Any]).flatMap { archive in
+      guard isForward else { return Video.parse(archive, fallbackOwner: author) }
+      let originalArchive = originalMajor["archive"] as? [String: Any]
+      let matchesOriginal = originalMajor.isEmpty || originalArchive?["bvid"] as? String == archive["bvid"] as? String
+      let originalAuthor = originalModules["module_author"] as? [String: Any] ?? [:]
+      return Video.parse(archive, fallbackOwner: matchesOriginal ? originalAuthor : [:])
     }
     return DynamicEntry(
-      id: id, mid: author["mid"] as? Int ?? 0, author: author["name"] as? String ?? "用户",
+      id: id, mid: CreatorIdentity.number(author["mid"]) ?? 0, author: author["name"] as? String ?? "用户",
       face: author["face"] as? String ?? "", date: author["pub_time"] as? String ?? "",
-      text: text,
-      original: originalText.isEmpty
-        ? "" : "@" + (originalAuthor["name"] as? String ?? "") + "\n" + originalText,
+      prose: .body(body), quotation: QuotedPost(original),
       pictures: Array(pictures.prefix(9)), video: video,
       commentID: Int(basic["comment_id_str"] as? String ?? "") ?? basic["comment_id"] as? Int ?? 0,
       commentType: basic["comment_type"] as? Int ?? 17,

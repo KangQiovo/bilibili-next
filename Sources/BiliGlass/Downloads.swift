@@ -335,7 +335,7 @@ enum ParallelMediaDownload {
       }
       let threads = max(
         1, min(32, UserDefaults.standard.object(forKey: "downloadThreads") as? Int ?? 4))
-      job.status = "下载视频 · \(threads) 连接"
+      job.status = "下载视频 | \(threads) 连接"
       persist()
       let v = try await ParallelMediaDownload.fetch(
         video, directory: temp.appendingPathComponent("video"), threads: threads

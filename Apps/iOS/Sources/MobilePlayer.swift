@@ -29,7 +29,9 @@ struct MobileNativePlayer: UIViewControllerRepresentable {
   var pip: MobilePiPSession? = nil
   var fullscreen = false
   var onSwipeDown: (() -> Void)? = nil
-  var onSingleTap: (() -> Void)? = nil
+  var onSingleTap: ((CGPoint) -> Void)? = nil
+  var gestureLayout: CGRect? = nil
+  var touchLocked = false
   @AppStorage("danmakuEnabled") private var enabled = true
   @AppStorage("danmakuOpacity") private var opacity = 0.85
   @AppStorage("danmakuScale") private var scale = 1.0
@@ -40,6 +42,9 @@ struct MobileNativePlayer: UIViewControllerRepresentable {
     let controller = UIViewController()
     let surface = VideoLayerView()
     controller.view = surface
+    #if DEBUG
+    if DuoPostureProbe.enabled { DuoPostureProbe.shared.attached(surface) }
+    #endif
     surface.backgroundColor = .black
     surface.videoLayer.player = store.playback.player
     surface.videoLayer.videoGravity = .resizeAspect
@@ -54,7 +59,8 @@ struct MobileNativePlayer: UIViewControllerRepresentable {
     surface.addGestureRecognizer(pan)
     let doubleTap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.doubleTap))
     doubleTap.numberOfTapsRequired = 2
-    let singleTap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.singleTap))
+    let singleTap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.singleTap(_:)))
+    context.coordinator.pictureTap = singleTap
     singleTap.require(toFail: doubleTap)
     surface.addGestureRecognizer(doubleTap)
     surface.addGestureRecognizer(singleTap)
@@ -128,6 +134,18 @@ struct MobileNativePlayer: UIViewControllerRepresentable {
     context.coordinator.onSwipeDown = onSwipeDown
     context.coordinator.onSingleTap = onSingleTap
     context.coordinator.fullscreen = fullscreen
+    let handler = context.coordinator
+    if handler.gestureLayout != gestureLayout || handler.touchLocked != touchLocked {
+      handler.gestureLayout = gestureLayout
+      handler.touchLocked = touchLocked
+      handler.cancelPan()
+      handler.store.playback.endTemporarySpeed()
+      for gesture in controller.view.gestureRecognizers ?? [] {
+        gesture.isEnabled = false
+        gesture.isEnabled = !touchLocked || gesture === handler.pictureTap
+      }
+      handler.canvas.isUserInteractionEnabled = !touchLocked
+    }
     if UIApplication.shared.applicationState != .active { context.coordinator.cancelPan() }
     context.coordinator.canvas.configure(items: store.danmaku.items, enabled: enabled, opacity: opacity, scale: scale, area: area, playing: store.playback.isPlaying, fullscreen: fullscreen)
     context.coordinator.caption.text = store.extras.text(at: store.playback.positionSeconds)
@@ -183,12 +201,17 @@ struct MobileNativePlayer: UIViewControllerRepresentable {
       return label
     }()
     var onSwipeDown: (() -> Void)?
-    var onSingleTap: (() -> Void)?
+    var onSingleTap: ((CGPoint) -> Void)?
+    weak var pictureTap: UITapGestureRecognizer?
     var fullscreen = false
+    var gestureLayout: CGRect?
+    var touchLocked = false
     let volumeView = MPVolumeView(frame: CGRect(x: -1000, y: 0, width: 100, height: 40))
     private var adjustment: String?
     private var initialLevel: Float = 0
-    @objc func singleTap() { onSingleTap?() }
+    @objc func singleTap(_ gesture: UITapGestureRecognizer) {
+      onSingleTap?(gesture.location(in: gesture.view))
+    }
     @objc func doubleTap() { store.playback.togglePlayback() }
     private var panAxis: NSLayoutConstraint.Axis?
     private var seekStart = 0.0
@@ -371,6 +394,214 @@ struct MobileMiniPlayer: View {
     }.padding(.horizontal, 16).padding(.vertical, 8)
   }
 }
+private extension Store {
+  @discardableResult
+  func submitMobileDanmaku(aid: Int, cid: Int) async -> Bool {
+    guard aid > 0, cid > 0, playback.detail?.aid == aid, playback.selectedCID == cid,
+          danmaku.canSubmitMessage else { return false }
+    guard account != nil else { login(); return false }
+    return await danmaku.send(aid: aid, api: api, player: playback.player, matchingCID: cid)
+  }
+}
+
+private struct DanmakuFieldAppearance: ViewModifier {
+  let focused: Bool
+
+  func body(content: Content) -> some View {
+    content
+      .textFieldStyle(.plain)
+      .font(.body)
+      .foregroundStyle(.primary)
+      .tint(biliPink)
+      .padding(.horizontal, 14)
+      .padding(.vertical, 8)
+      .frame(minHeight: 44)
+      .background(biliPink.opacity(focused ? 0.12 : 0.06), in: .capsule)
+      .overlay {
+        Capsule().strokeBorder(biliPink.opacity(focused ? 1 : 0.55), lineWidth: focused ? 2 : 1)
+          .allowsHitTesting(false)
+      }
+  }
+}
+
+/// Reports the keyboard overlap in the local coordinate space of this reader.
+struct PlaybackKeyboardCoverage: UIViewRepresentable {
+  let update: (CGRect?) -> Void
+
+  final class Reader: UIView {
+    var update: ((CGRect?) -> Void)?
+    private var previous: CGRect?
+    private var screenKeyboard: CGRect?
+    private var windowSizeAtNotification: CGSize?
+
+    override init(frame: CGRect) {
+      super.init(frame: frame)
+      keyboardLayoutGuide.followsUndockedKeyboard = true
+      keyboardLayoutGuide.usesBottomSafeArea = false
+      // The system can present or move its keyboard without relaying out this
+      // view. Frame notifications include the input method's candidate bar.
+      let events = [UIResponder.keyboardWillChangeFrameNotification, UIResponder.keyboardDidChangeFrameNotification,
+                    UIResponder.keyboardDidHideNotification]
+      for name in events {
+        NotificationCenter.default.addObserver(self, selector: #selector(keyboardChanged(_:)), name: name, object: nil)
+      }
+      let marker = UILayoutGuide()
+      addLayoutGuide(marker)
+      NSLayoutConstraint.activate([
+        marker.topAnchor.constraint(equalTo: keyboardLayoutGuide.topAnchor),
+        marker.bottomAnchor.constraint(equalTo: keyboardLayoutGuide.bottomAnchor),
+        marker.leadingAnchor.constraint(equalTo: keyboardLayoutGuide.leadingAnchor),
+        marker.trailingAnchor.constraint(equalTo: keyboardLayoutGuide.trailingAnchor)
+      ])
+    }
+    required init?(coder: NSCoder) { nil }
+    deinit { NotificationCenter.default.removeObserver(self) }
+
+    override func didMoveToWindow() {
+      super.didMoveToWindow()
+      screenKeyboard = nil
+      windowSizeAtNotification = nil
+      setNeedsLayout()
+    }
+
+    override func layoutSubviews() {
+      super.layoutSubviews()
+      if windowSizeAtNotification != window?.bounds.size { screenKeyboard = nil }
+      publishCoverage()
+    }
+
+    @objc private func keyboardChanged(_ note: Notification) {
+      guard let window else { return }
+      if let screen = note.object as? UIScreen, screen !== window.screen { return }
+      windowSizeAtNotification = window.bounds.size
+      if note.name == UIResponder.keyboardDidHideNotification {
+        screenKeyboard = .zero
+      } else {
+        screenKeyboard = (note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? NSValue)?.cgRectValue
+      }
+      publishCoverage()
+    }
+    private func publishCoverage() {
+      guard let window else { return }
+      let guide = keyboardLayoutGuide.layoutFrame.intersection(bounds)
+      let notified = screenKeyboard.map { convert($0, from: window.screen.coordinateSpace).intersection(bounds) }
+      let coverage = notified ?? guide
+      let overlap: CGRect? = coverage.isNull || coverage.isEmpty ? nil : coverage
+      guard previous != overlap else { return }
+      previous = overlap
+      DispatchQueue.main.async { [weak self] in
+        guard let self, self.window != nil, previous == overlap else { return }
+        update?(overlap)
+      }
+    }
+  }
+
+  func makeUIView(context: Context) -> Reader { Reader() }
+  func updateUIView(_ reader: Reader, context: Context) { reader.update = update }
+}
+
+struct SeatDanmakuComposer: View {
+  let store: Store
+  let onClose: () -> Void
+  @FocusState private var focused: Bool
+
+  var body: some View {
+    @Bindable var danmaku = store.danmaku
+    VStack(alignment: .leading, spacing: 4) {
+      if let status {
+        Text(status).font(.footnote)
+          .foregroundStyle(danmaku.sendError == nil ? Color.white.opacity(0.78) : .red)
+          .fixedSize(horizontal: false, vertical: true)
+          .padding(.horizontal, 6)
+          .accessibilityIdentifier("player-seat-danmaku-status")
+      }
+      HStack(spacing: 6) {
+        TextField("发一条弹幕", text: $danmaku.message)
+          .focused($focused).submitLabel(.send)
+          .modifier(DanmakuFieldAppearance(focused: focused))
+          .environment(\.colorScheme, .dark)
+          .onSubmit(submit)
+          .accessibilityLabel("弹幕内容").accessibilityIdentifier("player-seat-danmaku-field")
+
+        Button(action: dismiss) {
+          Image(systemName: "keyboard.chevron.compact.down")
+            .frame(width: 44, height: 44).contentShape(.rect)
+        }
+        .accessibilityLabel("收起键盘和弹幕输入框")
+        .accessibilityIdentifier("player-seat-danmaku-dismiss")
+
+        Button(action: submit) {
+          Group {
+            if danmaku.sending { ProgressView().tint(.white) }
+            else { Image(systemName: "paperplane.fill") }
+          }
+          .frame(width: 44, height: 44)
+          .background(readyToSubmit ? biliPink : .white.opacity(0.12), in: .circle)
+        }
+        .disabled(!readyToSubmit)
+        .accessibilityLabel(store.account == nil ? "登录并发送弹幕" : "发送弹幕")
+        .accessibilityIdentifier("player-seat-danmaku-submit")
+      }
+      .font(.body.weight(.semibold)).buttonStyle(.plain)
+    }
+    .padding(.horizontal, 6)
+    .padding(.top, 4)
+    .padding(.bottom, 1)
+    .foregroundStyle(.white)
+    .background(.black.opacity(0.86), in: .rect(cornerRadius: 14))
+    .accessibilityElement(children: .contain)
+    .accessibilityIdentifier("player-seat-danmaku-editor")
+    .task {
+      await Task.yield()
+      if !Task.isCancelled { focused = true }
+    }
+  }
+
+  private var hasDestination: Bool {
+    (store.playback.detail?.aid ?? 0) > 0 && store.playback.selectedCID > 0
+  }
+  private var readyToSubmit: Bool { hasDestination && store.danmaku.canSubmitMessage }
+  private var status: String? {
+    if let error = store.danmaku.sendError { return error }
+    if !hasDestination { return store.playback.isOffline ? "当前本地视频无法发送弹幕。" : "正在获取弹幕发送信息。" }
+    if store.danmaku.message.trimmingCharacters(in: .whitespacesAndNewlines).count > 100 { return "每条弹幕最多 100 个字。" }
+    if store.account == nil { return "登录后可发送弹幕。" }
+    return nil
+  }
+  private func submit() {
+    guard readyToSubmit, let aid = store.playback.detail?.aid else { return }
+    let cid = store.playback.selectedCID
+    Task {
+      let sent = await store.submitMobileDanmaku(aid: aid, cid: cid)
+      if sent && focused && store.danmaku.message.isEmpty { dismiss() }
+    }
+  }
+  private func dismiss() {
+    focused = false
+    onClose()
+  }
+}
+
+/// The reading position belongs to the current editing session, independently
+/// of the persistent positions of the information and comments tabs.
+@MainActor private final class DanmakuReadingPosition {
+  enum Space { case content }
+  struct Viewport: Equatable {
+    var rect: CGRect
+    var readingOffset: CGFloat
+  }
+  var row = CGRect.null
+  var viewport = Viewport(rect: .null, readingOffset: 0)
+  var beforeEditing: CGFloat?
+
+  func revealRowIfNeeded(using reader: ScrollViewProxy) {
+    let visible = viewport.rect
+    guard !row.isNull, !visible.isEmpty,
+          row.minY < visible.minY - 0.5 || row.maxY > visible.maxY + 0.5 else { return }
+    reader.scrollTo("player-detail-danmaku-row")
+  }
+}
+
 struct MobilePlayerContent: View {
   @Environment(\.columnNavigation) private var columns
   @Environment(\.dynamicTypeSize) private var textSize
@@ -382,9 +613,16 @@ struct MobilePlayerContent: View {
   @State private var details = false
   @State private var danmakuList = false
   @State private var danmakuSettings = false
+  @FocusState private var danmakuInputFocused: Bool
+  @State private var informationKeyboard: CGRect?
+  @State private var danmakuReading = DanmakuReadingPosition()
   @State private var queueList: MobileQueueKind?
-  @State private var dmText = ""
   @State private var openedTabletComments = false
+  @Environment(\.colorScheme) private var colorScheme
+  private var pageBackground: Color {
+    (visit.isImmersive && !visit.showsImmersiveInformation) || colorScheme == .dark ? .black : .white
+  }
+  @State private var commentLocation = CommentScrollLocation()
   @AppStorage("danmakuEnabled") private var dmEnabled = true
   @AppStorage("autoPlayNext") private var autoNext = false
   @AppStorage("autoPlayParts") private var autoParts = true
@@ -393,34 +631,21 @@ struct MobilePlayerContent: View {
     store.playerNavigation.active == visit.id || store.playerNavigation.root == nil
   }
   private var displayedDetail: Detail? { active ? store.playback.detail : visit.detail }
+  private var hidesChrome: Bool { visit.isImmersive || visit.expandsInlineVideo }
   var body: some View {
     Group {
       playerLayout
-        .navigationTitle("正在播放").navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-          if store.playerNavigation.root?.id == visit.id || store.playerNavigation.root == nil {
-            ToolbarItem(placement: .topBarLeading) {
-              Button {
-                store.returnFromPlayer()
-              } label: {
-                Image(systemName: "chevron.down")
-              }.accessibilityLabel("收起播放器").accessibilityIdentifier("return-from-player")
-            }
-          }
-          ToolbarItem(placement: .topBarTrailing) {
-            if store.playerNavigation.root?.id != visit.id && store.playerNavigation.root != nil {
-              Button {
-                store.returnFromPlayer()
-              } label: {
-                Image(systemName: "chevron.down")
-              }
-              .accessibilityLabel("收起播放器").accessibilityIdentifier("return-from-player")
-            }
-            Button {
-              details = true
-            } label: {
-              Image(systemName: "waveform.path.ecg")
-            }.accessibilityLabel("播放详情")
+        .environment(\.playbackPageBackground, pageBackground)
+        .background { pageBackground.ignoresSafeArea(.container) }
+        .navigationTitle("").navigationBarTitleDisplayMode(.inline)
+        .toolbar(hidesChrome ? .hidden : .visible, for: .navigationBar)
+        .modifier(DuoToolbarOrientation(page: .playback, immersive: hidesChrome))
+        .persistentSystemOverlays(hidesChrome ? .hidden : .automatic)
+        .statusBarHidden(hidesChrome)
+        .onChange(of: visit.isImmersive && !visit.showsImmersiveInformation) { _, informationHidden in
+          if informationHidden {
+            visit.expandsInlineVideo = false
+            UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
           }
         }
         .task(id: store.playback.detail?.aid) {
@@ -436,6 +661,10 @@ struct MobilePlayerContent: View {
             }
           #endif
         }
+        .task(id: "\(active ? displayedDetail?.video.bvid ?? "" : ""):\(showRelatedVideos)") {
+          guard active, !store.playback.isOffline, let detail = displayedDetail else { return }
+          await store.extras.loadDiscovery(detail: detail, api: store.api, includeRelated: showRelatedVideos)
+        }
         .task(id: store.playback.selectedCID) {
           let cid = store.playback.selectedCID
           guard cid > 0,
@@ -448,7 +677,7 @@ struct MobilePlayerContent: View {
           } else if let detail = displayedDetail {
             store.danmaku.start(
               cid: cid, aid: detail.aid, api: store.api, player: store.playback.player)
-            async let metadata: () = store.extras.load(detail: detail, cid: cid, api: store.api)
+            async let metadata: () = store.extras.loadPlayback(detail: detail, cid: cid, api: store.api)
             async let actions: () = store.actions.load(
               detail: detail, accountID: store.account?.mid, api: store.api)
             _ = await (metadata, actions)
@@ -458,7 +687,7 @@ struct MobilePlayerContent: View {
         .sheet(isPresented: $danmakuSettings) { MobileDanmakuSettings() }
         .sheet(item: $queueList) { MobileQueueList(store: store, kind: $0) }
         .sheet(isPresented: $danmakuList) {
-          NavigationStack {
+          MobileSheetNavigationStack {
             List {
               ForEach(store.danmaku.items) { item in
                 Button {
@@ -469,7 +698,7 @@ struct MobilePlayerContent: View {
                     Text(clock(item.time)).font(.caption.monospacedDigit())
                     Text(
                       item.mode == 8
-                        ? "代码弹幕 · 与电脑版相同，暂不执行"
+                        ? "代码弹幕 | 与电脑版相同，暂不执行"
                         : item.mode == 9
                           ? "BAS 动画弹幕"
                           : item.mode == 7 ? AdvancedDanmaku(item.text)?.text ?? "定位弹幕" : item.text
@@ -478,7 +707,7 @@ struct MobilePlayerContent: View {
                   }
                 }.foregroundStyle(.primary)
               }
-            }.navigationTitle("已加载弹幕").toolbar { Button("完成") { danmakuList = false } }
+            }.navigationTitle("已加载弹幕").toolbar { Button("完成", sheetSymbol: "checkmark") { danmakuList = false } }
           }
         }
         .sheet(
@@ -497,49 +726,162 @@ struct MobilePlayerContent: View {
         }
     }
   }
-  private var playerLayout: some View {
-    GeometryReader { geometry in
-      if UIDevice.current.userInterfaceIdiom == .pad || (geometry.size.width >= 700 && geometry.size.height >= 480) {
-        tabletPlayer(size: geometry.size)
+  @ToolbarContentBuilder
+  private func playerToolbar(inlineOptions: Bool) -> some ToolbarContent {
+    if store.playerNavigation.root?.id == visit.id || store.playerNavigation.root == nil {
+      ToolbarItem(placement: .topBarLeading) {
+        Button {
+          store.returnFromPlayer()
+        } label: {
+          Image(systemName: "chevron.down")
+        }.accessibilityLabel("收起播放器").accessibilityIdentifier("return-from-player")
+      }
+    }
+    ToolbarItemGroup(placement: .topBarTrailing) {
+      if store.playerNavigation.root?.id != visit.id && store.playerNavigation.root != nil {
+        Button {
+          store.returnFromPlayer()
+        } label: {
+          Image(systemName: "chevron.down")
+        }
+        .accessibilityLabel("收起播放器").accessibilityIdentifier("return-from-player")
+      }
+      if visit.section == 1, (displayedDetail?.aid ?? 0) > 0 {
+        Button {
+          if let top = commentLocation.headerOffset { visit.commentReading.move(to: top) }
+        } label: {
+          Image(systemName: "arrow.up.to.line")
+        }
+        .disabled(commentLocation.headerOffset == nil)
+        .accessibilityLabel("回到评论顶部").accessibilityIdentifier("comments-back-to-top")
+      }
+      if inlineOptions {
+        InlinePlaybackOptions(store: store, danmaku: $dmEnabled) { details = true }
       } else {
-        VStack(spacing: 0) {
-          video.frame(height: min(geometry.size.width * 9 / 16, max(150, geometry.size.height * 0.48)))
-          informationScroll(includingHeader: true)
+        Button {
+          details = true
+        } label: {
+          Image(systemName: "waveform.path.ecg")
+        }.accessibilityLabel("播放详情").accessibilityIdentifier("player-playback-details")
+      }
+    }
+  }
+
+  private var playerLayout: some View {
+    GeometryReader { container in
+      let pinVideo = !visit.isImmersive && container.size.height > container.size.width
+        && FullscreenPlayerRegions.obstructions(in: container).divisions.isEmpty
+      let inlineOptions = DuoDevice.isSupported || pinVideo
+      GeometryReader { geometry in
+        let safeBounds = visit.isImmersive || pinVideo ? controlsBounds(container: container, canvas: geometry) : nil
+        Group {
+          if UIDevice.current.userInterfaceIdiom == .pad {
+            tabletPlayer(size: geometry.size, layoutHeight: pinVideo ? container.size.height : nil,
+                         safeBounds: safeBounds)
+          } else {
+            MobilePlayerRegions(geometry: geometry, aspect: tabletVideoAspect, immersive: visit.isImmersive,
+                                expandsInlineVideo: visit.expandsInlineVideo, showingInformation: visit.showsImmersiveInformation, safeBounds: safeBounds,
+                                inlineLayoutHeight: pinVideo ? container.size.height : nil) {
+              video
+            } information: {
+              informationPanel(includingHeader: true)
+            }
+          }
+        }
+        .environment(\.fullscreenControlBounds, visit.isImmersive ? safeBounds : nil)
+        .environment(\.inlineVideoTopInset, pinVideo ? safeBounds?.minY : nil)
+        .environment(\.usesInlinePlaybackMenu, inlineOptions)
+        .background {
+          PlaybackKeyboardCoverage { covered in
+            let origin = geometry.frame(in: .global).origin
+            informationKeyboard = covered?.offsetBy(dx: origin.x, dy: origin.y)
+          }
+          .allowsHitTesting(false).accessibilityHidden(true)
+        }
+      }
+      .ignoresSafeArea(.container, edges: visit.isImmersive ? .all
+                       : visit.expandsInlineVideo ? [.top, .horizontal] : pinVideo ? .top : [])
+      .toolbar { playerToolbar(inlineOptions: inlineOptions) }
+      .toolbarBackgroundVisibility(pinVideo ? .hidden : .automatic, for: .navigationBar)
+    }
+    // The media and hinge layout uses the same window before and during typing.
+    // Only the information scroll and the dedicated seat editor avoid the keyboard.
+    .ignoresSafeArea(.keyboard, edges: .bottom)
+    #if DEBUG
+    .overlay {
+      if DuoPostureProbe.enabled {
+        GeometryReader { geometry in
+          let seatConsoleVisible = visit.isImmersive && !visit.showsImmersiveInformation
+            && DuoPostureProbe.shared.pose == .seat && geometry.size.height > geometry.size.width
+          DuoPostureTestMenu(store: store, size: geometry.size)
+            .padding(.top, seatConsoleVisible ? max(48, geometry.safeAreaInsets.top + 8) : 0)
+            .padding(.trailing, seatConsoleVisible ? 12 : 0)
+            .frame(maxWidth: .infinity, maxHeight: .infinity,
+                   alignment: visit.isImmersive && !seatConsoleVisible ? .bottomLeading : .topTrailing)
         }
       }
     }
+    .modifier(DuoLandscapeFixtureCanvas())
+    #endif
     .simultaneousGesture(DragGesture(minimumDistance: 24).onEnded { value in
       guard value.startLocation.x < 24, value.translation.width > 90,
         abs(value.translation.height) < value.translation.width * 0.5 else { return }
       if store.playerNavigation.path.isEmpty { store.returnFromPlayer() }
       else { store.playerNavigation.path.removeLast() }
-    })
+    }, isEnabled: !visit.isImmersive)
   }
-  private func tabletPlayer(size: CGSize) -> some View {
-    let wide = size.width >= 700 && size.width > size.height && size.height >= 480 && !textSize.isAccessibilitySize
-    let gap: CGFloat = wide ? 20 : 12
-    let panelWidth: CGFloat = wide ? size.width * 0.42 : 0
-    let available = max(1, size.width - 32 - (wide ? panelWidth + gap : 0))
+  // Media can reach the window edges. Interactive controls still use the safe
+  // viewport supplied by this presentation, including in a resized window.
+  private func controlsBounds(container: GeometryProxy, canvas: GeometryProxy) -> CGRect {
+    let inset = container.safeAreaInsets
+    let outer = container.frame(in: .global)
+    let origin = canvas.frame(in: .global).origin
+    // The navigation host can already inset its proposed bounds by the same
+    // notch or Home Indicator that GeometryProxy reports. Apply each edge once.
+    let proposed = outer.offsetBy(dx: -origin.x, dy: -origin.y)
+    let displaySafe = CGRect(x: inset.leading, y: inset.top,
+                             width: max(0, canvas.size.width - inset.leading - inset.trailing),
+                             height: max(0, canvas.size.height - inset.top - inset.bottom))
+    let available = proposed.intersection(displaySafe)
+    return available.isNull ? .zero : available
+  }
+  private func tabletPlayer(size: CGSize, layoutHeight: CGFloat?, safeBounds: CGRect?) -> some View {
+    let immersive = visit.isImmersive
     let aspect = tabletVideoAspect
-    let maxHeight = max(120, size.height * (wide ? 0.64 : textSize.isAccessibilitySize ? 0.35 : 0.52))
-    let videoWidth = min(available, maxHeight * aspect)
-    let layout = wide ? AnyLayout(HStackLayout(alignment: .top, spacing: gap))
+    let watching = FullscreenPlayerRegions(size: size, divisions: [], occlusions: [],
+                                          showingInformation: visit.showsImmersiveInformation, safeBounds: safeBounds,
+                                          videoAspect: aspect)
+    let hiddenPanel = immersive && !visit.showsImmersiveInformation
+    let inlineSize = CGSize(width: size.width, height: layoutHeight ?? size.height)
+    let metrics = TabletPlaybackGeometry(size: inlineSize, aspect: aspect, largeText: textSize.isAccessibilitySize)
+    let wide = metrics.sideBySide
+    let gap = metrics.gap
+    let videoWidth = metrics.videoWidth
+    let inlineWidth: CGFloat? = wide || metrics.usesStackedPortraitControls ? nil : videoWidth
+    let showMetadataAboveVideo = metrics.metadataAboveVideo && !wide && layoutHeight == nil
+    let layout = immersive ? AnyLayout(ZStackLayout(alignment: .topLeading)) : wide ? AnyLayout(HStackLayout(alignment: .top, spacing: gap))
       : AnyLayout(VStackLayout(spacing: gap))
     return layout {
       VStack(alignment: .leading, spacing: 12) {
-        if !textSize.isAccessibilitySize, let detail = displayedDetail { metadata(detail) }
-        video.frame(width: videoWidth, height: videoWidth / aspect)
-          .frame(maxWidth: .infinity)
-        if wide, let detail = displayedDetail {
-          ScrollView { playbackInformation(detail) }
-            .scrollDismissesKeyboard(.immediately)
-            .accessibilityIdentifier("tablet-player-actions")
-        }
+        if !immersive && showMetadataAboveVideo, let detail = displayedDetail { metadata(detail) }
+        videoPane(edgeAligned: layoutHeight != nil)
+          .frame(width: immersive ? size.width : inlineWidth,
+                    height: immersive ? size.height : wide ? nil : videoWidth / aspect)
+          .frame(maxWidth: .infinity, maxHeight: wide || immersive ? .infinity : nil)
+          .environment(\.usesStackedPortraitControls, !immersive && metrics.usesStackedPortraitControls)
+          .environment(\.usesBottomPlaybackDock, !immersive && wide)
       }.frame(maxWidth: .infinity, alignment: .topLeading)
-      informationScroll(includingHeader: textSize.isAccessibilitySize, includingActions: !wide)
-        .frame(width: wide ? panelWidth : nil)
-    }.padding(16)
-      .background(.background)
+      informationPanel(includingHeader: !showMetadataAboveVideo || immersive)
+        .frame(width: immersive && !hiddenPanel ? watching.information.width : metrics.informationFrame?.width,
+               height: immersive && !hiddenPanel ? watching.information.height : metrics.informationFrame?.height)
+        .offset(x: immersive && !hiddenPanel ? watching.information.minX : 0,
+                y: immersive && !hiddenPanel ? watching.information.minY : 0)
+        .allowsHitTesting(!hiddenPanel).accessibilityHidden(hiddenPanel).opacity(hiddenPanel ? 0 : 1)
+    }
+      .padding(.horizontal, immersive ? 0 : 16)
+      .padding(.top, immersive || layoutHeight != nil ? 0 : 16)
+      .padding(.bottom, immersive ? 0 : 16)
+      .background(pageBackground)
       .onChange(of: wide, initial: true) { _, expanded in
         if expanded && !openedTabletComments { visit.section = 1; openedTabletComments = true }
       }
@@ -551,22 +893,119 @@ struct MobilePlayerContent: View {
     guard size.width.isFinite, size.height.isFinite, size.width > 0, size.height > 0 else { return 16 / 9 }
     return size.width / size.height
   }
-  private func informationScroll(includingHeader: Bool, includingActions: Bool = true) -> some View {
-    ScrollView {
-      information(includingHeader: includingHeader, includingActions: includingActions)
-        .padding(UIDevice.current.userInterfaceIdiom == .pad ? 0 : 16)
-        .frame(maxWidth: 1280).frame(maxWidth: .infinity)
-    }.scrollDismissesKeyboard(.interactively).scrollPosition($visit.scroll)
-      .accessibilityIdentifier("player-information")
+  private func informationPanel(includingHeader: Bool) -> some View {
+    GeometryReader { geometry in
+      let pane = geometry.frame(in: .global)
+      let area = visibleInformation(pane)
+      informationContents(includingHeader: includingHeader, availableHeight: area.height)
+        .frame(width: area.width, height: area.height)
+        .background(pageBackground)
+        .offset(x: area.minX - pane.minX, y: area.minY - pane.minY)
+    }
   }
-  private var video: some View {
+
+  private func visibleInformation(_ pane: CGRect) -> CGRect {
+    guard let keyboard = informationKeyboard, pane.intersects(keyboard) else { return pane }
+    let clear = PlayerRegionGeometry.clear(pane, of: [keyboard])
+    // On a short screen the keyboard can cover the whole lower pane. Keep
+    // the editor and its dismiss action reachable above it at the same width.
+    if clear.height < 88 || clear.width < min(212, pane.width) {
+      let height = min(88, pane.height, max(0, keyboard.minY))
+      return CGRect(x: pane.minX, y: keyboard.minY - height, width: pane.width, height: height)
+    }
+    return clear
+  }
+
+  private func informationContents(includingHeader: Bool, availableHeight: CGFloat) -> some View {
+    // Keep the close row in place during editing when there is room for
+    // the header, the input row and one more 44-point row of context.
+    let hasRoomForHeader = availableHeight >= 3 * 44
+    return VStack(spacing: 0) {
+      if visit.isImmersive && visit.showsImmersiveInformation &&
+          (!danmakuInputFocused || hasRoomForHeader) {
+        HStack {
+          Spacer()
+          Button {
+            visit.showsImmersiveInformation = false
+          } label: {
+            Image(systemName: "xmark").font(.body.weight(.semibold))
+              .frame(width: 44, height: 44).contentShape(.rect)
+          }.buttonStyle(.plain)
+            .accessibilityLabel(visit.section == 1 ? "关闭评论区" : "关闭视频简介")
+            .accessibilityIdentifier("player-close-information")
+        }.padding(.horizontal, 8).background(pageBackground)
+      }
+      informationScroll(includingHeader: includingHeader)
+    }
+  }
+  private func informationScroll(includingHeader: Bool) -> some View {
+    ScrollViewReader { reader in
+      ScrollView {
+        information(includingHeader: includingHeader)
+          .padding(UIDevice.current.userInterfaceIdiom == .pad ? 0 : 16)
+          // Keep the header anchored while lazy comments remeasure around the keyboard.
+          .frame(maxWidth: 1280, alignment: .topLeading)
+          .frame(maxWidth: .infinity, alignment: .top)
+          .commentScrollContent()
+          .coordinateSpace(name: DanmakuReadingPosition.Space.content)
+      }.scrollDismissesKeyboard(.immediately)
+        .modifier(CommentBackToTop(memory: visit.section == 1 ? visit.commentReading : visit.infoReading,
+                                   playerLocation: visit.section == 1 ? commentLocation : nil,
+                                   showsOverlay: visit.isImmersive))
+        .safeAreaInset(edge: .bottom, spacing: 0) { LowerPlaybackTransport(store: store) }
+        .environment(\.feedScrollProxy, reader)
+        .id(visit.section)
+        .accessibilityIdentifier("player-information")
+        .onScrollGeometryChange(for: DanmakuReadingPosition.Viewport.self) { geometry in
+          // A system keyboard inset can extend visibleRect beyond the pane actually on screen.
+          var visible = geometry.visibleRect
+          visible.size.height = min(visible.height, geometry.containerSize.height)
+          // ScrollPosition uses zero at the top, including when UIKit insets the scroll content.
+          return .init(rect: visible, readingOffset: max(0, geometry.contentOffset.y + geometry.contentInsets.top))
+        } action: { old, viewport in
+          danmakuReading.viewport = viewport
+          if viewport.rect.size != old.rect.size && danmakuInputFocused && informationKeyboard != nil {
+            // With no anchor SwiftUI scrolls only as far as needed to expose
+            // the complete row, including the keyboard dismissal button.
+            danmakuReading.revealRowIfNeeded(using: reader)
+          }
+        }
+        .onChange(of: danmakuInputFocused) { _, focused in
+          if focused {
+            if danmakuReading.beforeEditing == nil { danmakuReading.beforeEditing = danmakuReading.viewport.readingOffset }
+            if informationKeyboard != nil { danmakuReading.revealRowIfNeeded(using: reader) }
+          } else if informationKeyboard == nil {
+            restoreDanmakuReadingPosition()
+          }
+        }
+        .onChange(of: informationKeyboard) { _, keyboard in
+          if keyboard == nil { restoreDanmakuReadingPosition() }
+        }
+        .onScrollPhaseChange { _, phase in
+          if phase == .interacting { danmakuReading.beforeEditing = nil }
+        }
+        .onChange(of: visit.section) { danmakuReading.beforeEditing = nil }
+    }
+  }
+
+  private func restoreDanmakuReadingPosition() {
+    guard let saved = danmakuReading.beforeEditing else { return }
+    danmakuReading.beforeEditing = nil
+    if abs(danmakuReading.viewport.readingOffset - saved) > 0.5 {
+      let reading = visit.section == 1 ? visit.commentReading : visit.infoReading
+      reading.move(to: saved)
+    }
+  }
+  private var video: some View { videoPane(edgeAligned: false) }
+
+  private func videoPane(edgeAligned: Bool) -> some View {
     Group {
-      if active { MobileVideoPlayer(store: store) } else { Color.black }
-    }.background(.black).clipShape(.rect(cornerRadius: UIDevice.current.userInterfaceIdiom == .pad ? AppMetrics.mediaRadius : 0))
+      if active { MobileVideoPlayer(store: store, visit: visit) } else { pageBackground }
+    }.background(pageBackground).clipShape(.rect(cornerRadius: UIDevice.current.userInterfaceIdiom == .pad && !visit.isImmersive && !edgeAligned ? AppMetrics.mediaRadius : 0))
       .accessibilityElement(children: .contain)
       .accessibilityIdentifier("player-viewport")
   }
-  private func information(includingHeader: Bool, includingActions: Bool) -> some View {
+  private func information(includingHeader: Bool) -> some View {
     VStack(alignment: .leading, spacing: 18) {
       if store.playback.buffering && !store.playback.loading {
         Label("正在缓冲…", systemImage: "arrow.trianglehead.2.clockwise")
@@ -577,7 +1016,7 @@ struct MobilePlayerContent: View {
       }
       if let detail = displayedDetail {
         if includingHeader { metadata(detail) }
-        if includingActions { playbackInformation(detail) }
+        playbackInformation(detail)
         Picker("内容", selection: $visit.section) {
           Text("简介").tag(0)
           Text(commentTitle(detail)).tag(1)
@@ -588,7 +1027,7 @@ struct MobilePlayerContent: View {
           description(detail)
         }
       }
-    }.frame(maxWidth: .infinity, alignment: .leading)
+    }.frame(maxWidth: .infinity, alignment: .topLeading)
   }
   private func playbackInformation(_ detail: Detail) -> some View {
     VStack(alignment: .leading, spacing: 14) {
@@ -609,27 +1048,21 @@ struct MobilePlayerContent: View {
     VStack(alignment: .leading, spacing: 8) {
       Text(detail.video.title).font(columns ? .title2.bold() : .title3.bold()).textSelection(.enabled)
           .accessibilityIdentifier("player-title")
-        ViewThatFits(in: .horizontal) {
-          HStack {
-            MobileProfileLink(store: store, mid: detail.ownerID) {
-              Label(detail.video.author, systemImage: "person.crop.circle")
-                .accessibilityIdentifier("player-author")
-            }
-            Spacer()
-            Text(detail.video.bvid).font(.caption).foregroundStyle(.secondary)
-          }
-          VStack(alignment: .leading, spacing: 8) {
-            MobileProfileLink(store: store, mid: detail.ownerID) {
-              Label(detail.video.author, systemImage: "person.crop.circle")
-                .accessibilityIdentifier("player-author")
-            }
-            Text(detail.video.bvid).font(.caption).foregroundStyle(.secondary)
-          }
-        }
+      HStack {
+        PlaybackCreator(store: store, detail: detail)
+        Spacer(minLength: 4)
+        PlaybackFollowButton(store: store, mid: detail.playbackCreatorID)
+      }
+      HStack(spacing: 10) {
         if let date = detail.video.publishedAt {
-          Text(date.formatted(AppDateFormat.timestamp)).font(.caption).foregroundStyle(
-            .secondary)
+          Text(date.formatted(AppDateFormat.timestamp))
+            .accessibilityIdentifier("player-published-date")
         }
+        if detail.video.bvid.hasPrefix("BV") {
+          let aid = detail.aid > 0 ? detail.aid : detail.video.aid ?? 0
+          PlaybackVideoIdentifier(bvid: detail.video.bvid, aid: aid).id(detail.video.bvid)
+        }
+      }.font(.caption).foregroundStyle(.secondary)
     }
   }
   private func commentTitle(_ detail: Detail) -> String {
@@ -680,21 +1113,19 @@ struct MobilePlayerContent: View {
         TextField(
           "发一条弹幕",
           text: Binding(get: { store.danmaku.message }, set: { store.danmaku.message = $0 })
-        ).textFieldStyle(.roundedBorder).accessibilityIdentifier("danmaku-input")
+        )
+          .modifier(DanmakuFieldAppearance(focused: danmakuInputFocused))
+          .accessibilityIdentifier("danmaku-input")
+          .keyboardDismissButton("danmaku-input", focus: $danmakuInputFocused)
         Button("发送") {
-          if store.account == nil {
-            store.login()
-          } else {
-            Task {
-              await store.danmaku.send(
-                aid: detail.aid, api: store.api, player: store.playback.player)
-            }
-          }
-        }.disabled(
-          store.danmaku.sending
-            || store.danmaku.message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            || store.danmaku.message.count > 100)
+          let cid = store.playback.selectedCID
+          Task { await store.submitMobileDanmaku(aid: detail.aid, cid: cid) }
+        }.disabled(!store.danmaku.canSubmitMessage)
       }
+      .id("player-detail-danmaku-row")
+      .onGeometryChange(for: CGRect.self) {
+        $0.frame(in: .named(DanmakuReadingPosition.Space.content))
+      } action: { danmakuReading.row = $0 }
       if let error = store.danmaku.sendError {
         Text(error).font(.caption).foregroundStyle(.red)
       }
@@ -722,10 +1153,10 @@ struct MobilePlayerContent: View {
       ).accessibilityLabel("当前字幕：" + subtitle)
     }
     if detail.pages.count > 1 {
-      sequenceButton(.parts, title: "分 P · \(detail.pages.count) P", subtitle: "当前视频的不同分段")
+      sequenceButton(.parts, title: "分 P | \(detail.pages.count) P", subtitle: "当前视频的不同分段")
     }
     if let collection = detail.collection, !collection.items.isEmpty {
-      sequenceButton(.collection, title: "合集 · " + collection.title, subtitle: "\(collection.items.count) 个视频")
+      sequenceButton(.collection, title: "合集 | " + collection.title, subtitle: "\(collection.items.count) 个视频")
     }
     if !store.queue.isEmpty && detail.collection == nil {
       sequenceButton(.playlist, title: "播放列表", subtitle: "\(store.queue.count) 个视频")
@@ -735,7 +1166,12 @@ struct MobilePlayerContent: View {
       ScrollView(.horizontal) {
         HStack {
           ForEach(store.extras.tags) { tag in
-            Text(tag.title).font(.caption).padding(8).background(.quaternary, in: .capsule)
+            NavigationLink(value: MobilePlayerRoute.tagSearch(tag.title)) {
+              Text(verbatim: tag.title).font(.caption).padding(8).background(.quaternary, in: .capsule)
+            }
+            .buttonStyle(.plain)
+            .accessibilityHint("搜索这个标签的视频")
+            .accessibilityIdentifier("video-tag-\(tag.id)")
           }
         }
       }
@@ -743,8 +1179,7 @@ struct MobilePlayerContent: View {
     if let error = store.extras.error {
       MobileError(text: error) {
         Task {
-          await store.extras.load(
-            detail: detail, cid: store.playback.selectedCID, api: store.api, refresh: true)
+          await store.extras.loadDiscovery(detail: detail, api: store.api, includeRelated: showRelatedVideos, refresh: true)
         }
       }
     }
@@ -752,6 +1187,49 @@ struct MobilePlayerContent: View {
       Text("相关推荐").font(.headline)
       MobileVideoGrid(videos: store.extras.related, store: store)
     }
+  }
+}
+private struct PlaybackVideoIdentifier: View {
+  let bvid: String
+  let aid: Int
+  @State private var showsAV = false
+  @State private var copyCount = 0
+  @State private var copied = false
+
+  private var number: String { showsAV ? "AV\(aid)" : bvid }
+
+  var body: some View {
+    Button(action: toggleNumber) {
+      HStack(spacing: 3) {
+        Text(verbatim: number).lineLimit(1).minimumScaleFactor(0.7)
+        if copied { Image(systemName: "checkmark").foregroundStyle(.tint) }
+      }
+      .frame(minHeight: 44).contentShape(.rect)
+    }
+    .buttonStyle(.plain)
+    .contextMenu {
+      Button("复制 BV 号", systemImage: "document.on.document", action: copyBV)
+    }
+    .accessibilityLabel(number)
+    .accessibilityHint(aid > 0 ? "点按切换 BV 和 AV 号，长按打开复制菜单" : "长按打开复制菜单")
+    .accessibilityAction(named: "复制 BV 号") { copyBV() }
+    .accessibilityIdentifier("player-video-number")
+    .sensoryFeedback(.success, trigger: copyCount)
+    .task(id: copyCount) {
+      guard copied else { return }
+      do { try await Task.sleep(for: .seconds(1.2)); copied = false } catch {}
+    }
+  }
+
+  private func toggleNumber() {
+    if aid > 0 { showsAV.toggle() }
+  }
+
+  private func copyBV() {
+    UIPasteboard.general.string = bvid
+    copied = true
+    copyCount += 1
+    UIAccessibility.post(notification: .announcement, argument: "已复制 BV 号")
   }
 }
 enum MobileQueueKind: String, Identifiable {
@@ -773,7 +1251,7 @@ struct MobileQueueList: View {
   private var title: String {
     switch kind {
     case .parts: "分 P"
-    case .collection: "合集 · " + (store.playback.detail?.collection?.title ?? "")
+    case .collection: "合集 | " + (store.playback.detail?.collection?.title ?? "")
     case .playlist: "播放列表"
     }
   }
@@ -783,7 +1261,7 @@ struct MobileQueueList: View {
       && (kind != .parts || item.cid == store.playback.selectedCID)
   }
   var body: some View {
-    NavigationStack {
+    MobileSheetNavigationStack {
       ScrollViewReader { proxy in
         List {
           Section {
@@ -823,7 +1301,7 @@ struct MobileQueueList: View {
           }
         }
       }.navigationTitle(title)
-        .navigationBarTitleDisplayMode(.inline).toolbar { Button("完成") { dismiss() } }
+        .navigationBarTitleDisplayMode(.inline).toolbar { Button("完成", sheetSymbol: "checkmark") { dismiss() } }
     }.presentationDetents([.medium, .large]).presentationDragIndicator(.visible)
   }
 }
@@ -835,7 +1313,7 @@ struct MobilePlaybackDetails: View {
   @State private var copied = false
   @Environment(\.dismiss) private var dismiss
   var body: some View {
-    NavigationStack {
+    MobileSheetNavigationStack {
       List {
         LabeledContent("实际分辨率", value: store.playback.actualSize)
         LabeledContent("格式", value: store.playback.sourceFormat)
@@ -903,7 +1381,7 @@ struct MobilePlaybackDetails: View {
             }.font(.caption)
           }
         }
-      }.navigationTitle("播放详情").toolbar { Button("完成") { dismiss() } }.task {
+      }.navigationTitle("播放详情").toolbar { Button("完成", sheetSymbol: "checkmark") { dismiss() } }.task {
         while !Task.isCancelled {
           stats = await store.playback.transferStats()
           network = await store.playback.networkStats()

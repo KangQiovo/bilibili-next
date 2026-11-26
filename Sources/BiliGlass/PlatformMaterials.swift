@@ -24,7 +24,43 @@ enum AppMetrics {
 
 extension View {
   func moduleControl() -> some View { controlSize(.regular).frame(minHeight: AppMetrics.controlHeight) }
+
+  @ViewBuilder
+  func keyboardDismissButton(_ fieldID: String, focus: FocusState<Bool>.Binding? = nil) -> some View {
+    #if os(iOS)
+    modifier(KeyboardDismissButton(fieldID: fieldID, existingFocus: focus))
+    #else
+    self
+    #endif
+  }
 }
+
+#if os(iOS)
+private struct KeyboardDismissButton: ViewModifier {
+  let fieldID: String
+  let existingFocus: FocusState<Bool>.Binding?
+  @FocusState private var editing: Bool
+
+  func body(content: Content) -> some View {
+    let focus = existingFocus ?? $editing
+    HStack(alignment: .top, spacing: 4) {
+      content.focused(focus)
+      if focus.wrappedValue {
+        Button {
+          focus.wrappedValue = false
+        } label: {
+          Image(systemName: "keyboard.chevron.compact.down")
+            .font(.body.weight(.medium))
+            .frame(width: 44, height: 44).contentShape(.rect)
+        }
+        .buttonStyle(.plain).foregroundStyle(.secondary)
+        .accessibilityLabel("收起键盘")
+        .accessibilityIdentifier(fieldID + "-dismiss-keyboard")
+      }
+    }
+  }
+}
+#endif
 
 /// Keep Liquid Glass on current systems and use native materials on Sequoia.
 struct AppGlass {

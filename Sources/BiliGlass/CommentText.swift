@@ -10,20 +10,45 @@ struct CommentEmote: Hashable, Sendable {
   let url: URL
   let large: Bool
 
+  let alternatives: [URL]
+  let motionCandidates: Set<URL>
+  let poster: URL?
+  let pack: String?
+  let identifier: String?
+  let kind: Int?
+  let width: Int?
+  let height: Int?
+
+  init?(token: String, payload: [String: Any]) {
+    guard !token.isEmpty, token.count <= 128 else { return nil }
+    var candidates: [URL] = []
+    for key in ["webp_url", "gif_url", "icon_url", "url"] {
+      if let raw = payload[key] as? String, let address = BiliImageURL.parse(raw),
+        !candidates.contains(address) { candidates.append(address) }
+    }
+    guard let first = candidates.first else { return nil }
+    self.token = token
+    url = first
+    alternatives = Array(candidates.dropFirst())
+    motionCandidates = Set(["webp_url", "gif_url"].compactMap { (payload[$0] as? String).flatMap(BiliImageURL.parse) })
+    poster = ["icon_url", "url"].compactMap { (payload[$0] as? String).flatMap(BiliImageURL.parse) }.first
+    let meta = payload["meta"] as? [String: Any]
+    large = (payload["size"] as? Int ?? meta?["size"] as? Int) == 2
+    kind = payload["type"] as? Int
+    width = payload["width"] as? Int ?? meta?["width"] as? Int
+    height = payload["height"] as? Int ?? meta?["height"] as? Int
+    func id(_ key: String) -> String? {
+      payload[key] as? String ?? (payload[key] as? NSNumber)?.stringValue
+    }
+    pack = id("package_id")
+    identifier = id("id")
+  }
+
   static func parse(_ raw: Any?) -> [String: CommentEmote] {
     guard let entries = raw as? [String: [String: Any]] else { return [:] }
     var result: [String: CommentEmote] = [:]
-    for (token, entry) in entries.sorted(by: { $0.key < $1.key }).prefix(128) {
-      guard !token.isEmpty, token.count <= 128, let address = entry["url"] as? String,
-        var url = URLComponents(string: address.hasPrefix("//") ? "https:" + address : address),
-        ["http", "https"].contains(url.scheme?.lowercased() ?? ""),
-        let host = url.host?.lowercased(),
-        host == "hdslb.com" || host.hasSuffix(".hdslb.com") || host == "biliimg.com" || host.hasSuffix(".biliimg.com"),
-        url.user == nil, url.password == nil else { continue }
-      url.scheme = "https"
-      guard let imageURL = url.url else { continue }
-      let size = (entry["meta"] as? [String: Any])?["size"] as? Int ?? 1
-      result[token] = CommentEmote(token: token, url: imageURL, large: size == 2)
+    for (token, value) in entries.sorted(by: { $0.key < $1.key }).prefix(128) {
+      result[token] = CommentEmote(token: token, payload: value)
     }
     return result
   }
@@ -31,7 +56,7 @@ struct CommentEmote: Hashable, Sendable {
     let rows = raw as? [[String: Any]] ?? []
     let entries = rows.reduce(into: [String: [String: Any]]()) { result, row in
       guard let token = row["text"] as? String else { return }
-      result[token] = ["url": row["url"] ?? "", "meta": ["size": row["size"] ?? 1]]
+      result[token] = row
     }
     return parse(entries)
   }
@@ -81,15 +106,23 @@ struct CommentTextContent: Hashable, Sendable {
   }
 }
 
-/// A single native Text keeps wrapping and selection; no web view or per-frame timer.
+extension CommentTextContent {
+  var prose: DynamicProse {
+    let runs: [DynamicProse.Run] = parts.map { part in
+      switch part {
+      case .text(let text): return .init(text)
+      case .emote(let picture): return .init(picture.token, .picture(picture))
+      }
+    }
+    return DynamicProse(source: message, runs: runs)
+  }
+}
+
 struct CommentText: View {
   let content: CommentTextContent
   var copyTitle = "复制评论"
-  @State private var images: [URL: CGImage] = [:]
-  @ScaledMetric(relativeTo: .body) private var smallSize = 20.0
-  @ScaledMetric(relativeTo: .body) private var largeSize = 40.0
   var body: some View {
-    inlineText.font(.body).textSelection(.enabled).accessibilityLabel(content.message)
+    ProseText(prose: content.prose)
       .contextMenu {
         Button(copyTitle) {
           #if os(macOS)
@@ -100,44 +133,5 @@ struct CommentText: View {
           #endif
         }
       }
-      .task(id: content) {
-        let requested = content
-        let loaded = await withTaskGroup(of: (URL, CGImage?).self) { group in
-          var iterator = requested.emotes.makeIterator()
-          func enqueue(_ emote: CommentEmote) {
-            group.addTask { (emote.url, try? await ThumbnailCache.shared.thumbnail(emote.url, maxPixelSize: 128)) }
-          }
-          for _ in 0..<4 { if let emote = iterator.next() { enqueue(emote) } }
-          var result: [URL: CGImage] = [:]
-          for await (url, image) in group {
-            if Task.isCancelled { group.cancelAll(); break }
-            if let image { result[url] = image }
-            if let next = iterator.next() { enqueue(next) }
-          }
-          return result
-        }
-        guard !Task.isCancelled else { return }
-        images = loaded
-      }
-  }
-  private var inlineText: Text {
-    content.parts.reduce(Text("")) { accumulated, part in
-      switch part {
-      case .text(let value): return Text("\(accumulated)\(Text(verbatim: value))")
-      case .emote(let emote):
-        guard let image = images[emote.url] else { return Text("\(accumulated)\(Text(verbatim: emote.token))") }
-        let size = emote.large ? largeSize : smallSize
-        let ratio = min(2, max(0.5, Double(image.width) / Double(max(1, image.height))))
-        #if os(macOS)
-        let icon = NSImage(cgImage: image, size: NSSize(width: size * ratio, height: size))
-        let attachment = Text(Image(nsImage: icon)).baselineOffset(emote.large ? -8 : -4)
-        #else
-        let renderer = UIGraphicsImageRenderer(size: CGSize(width: size * ratio, height: size))
-        let icon = renderer.image { _ in UIImage(cgImage: image).draw(in: CGRect(x: 0, y: 0, width: size * ratio, height: size)) }
-        let attachment = Text(Image(uiImage: icon)).baselineOffset(emote.large ? -8 : -4)
-        #endif
-        return Text("\(accumulated)\(attachment)")
-      }
-    }
   }
 }

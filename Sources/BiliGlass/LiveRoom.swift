@@ -153,7 +153,6 @@ extension API {
   var started = false
   #if os(iOS)
   var fullscreen = false
-  var orientation = MobilePlayerOrientation()
   #endif
   var info: LiveRoomInfo
   var qualities: [LiveQuality] = []
@@ -383,7 +382,7 @@ extension API {
     generation = UUID(); disconnectChat(); status = nil
     player.pause(); player.replaceCurrentItem(with: nil)
     #if os(iOS)
-    orientation.restore(); fullscreen = false
+    fullscreen = false
     #endif
     #if os(macOS)
     activity.setPlaying(false)
@@ -437,7 +436,6 @@ struct CatalogLivePlayer: View {
   @State private var showWebsite = false
   #if os(iOS)
   private var fullscreen: Bool { model.fullscreen }
-  private var orientation: MobilePlayerOrientation { model.orientation }
   #else
   @State private var sheetWindow: NSWindow?
   @State private var keys = LiveRoomKeys()
@@ -454,9 +452,15 @@ struct CatalogLivePlayer: View {
     ZStack {
       #if os(iOS)
       if fullscreen { fullscreenPlayer }
-      else { roomContent }
+      else if DuoDevice.isSupported {
+        MobileSheetNavigationStack {
+          roomContent(inlineClose: false)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .duoSheetAction(.cancellationAction)) { closeRoomButton } }
+        }
+      } else { roomContent(inlineClose: true) }
       #else
-      roomContent
+      roomContent(inlineClose: true)
       #endif
     }
       .task {
@@ -477,11 +481,8 @@ struct CatalogLivePlayer: View {
         model.sheetDidDisappear()
         #endif
       }
-      .sheet(isPresented: $showWebsite) { website }
-      #if os(iOS)
-      .onChange(of: fullscreen) { if !fullscreen { orientation.restore() } }
-      .background(MobilePlayerWindowReader(orientation: orientation))
-      #else
+      .sheet(isPresented: $showWebsite) { website.onAppear { model.player.pause() } }
+      #if os(macOS)
       .background(LiveWindowReader { sheetWindow = $0; keys.window = $0 })
       .onAppear {
         keys.onTogglePlayback = { model.togglePlayback() }
@@ -496,11 +497,11 @@ struct CatalogLivePlayer: View {
     if store.liveFullscreen.open(model: model, window: sheetWindow) { dismiss() }
   }
   #endif
-  private var roomContent: some View {
+  private func roomContent(inlineClose: Bool) -> some View {
     GeometryReader { geometry in
       let wide = geometry.size.width >= 900
       VStack(alignment: .leading, spacing: AppMetrics.sectionSpacing) {
-        header(compact: geometry.size.width < 650)
+        header(compact: geometry.size.width < 650, inlineClose: inlineClose)
         let layout = wide ? AnyLayout(HStackLayout(alignment: .top, spacing: 16)) : AnyLayout(VStackLayout(spacing: 16))
         layout {
           VStack(spacing: 12) { inlineVideo; controls }.frame(maxWidth: .infinity)
@@ -509,26 +510,29 @@ struct CatalogLivePlayer: View {
       }.padding(AppMetrics.pageInset)
     }.liveRoomPresentationSize()
   }
-  private func header(compact: Bool) -> some View {
+  private var closeRoomButton: some View {
+    Button {
+      #if os(iOS)
+      model.stop(); store.liveRoom = nil
+      #else
+      dismiss()
+      #endif
+    } label: {
+      Image(systemName: "xmark").frame(width: 20, height: 20)
+    }.moduleControl().accessibilityLabel("关闭直播间").keyboardShortcut(.cancelAction)
+  }
+  private func header(compact: Bool, inlineClose: Bool) -> some View {
     VStack(alignment: .leading, spacing: 12) {
       HStack(spacing: 12) {
         Thumbnail(url: model.info.face, mode: .fill, placeholder: "person.crop.circle").frame(width: 40, height: 40).clipShape(.circle)
         VStack(alignment: .leading, spacing: 4) {
           Text(model.info.title).font(.headline).lineLimit(1)
-          Text([model.info.name, model.info.area, "直播间 \(model.info.id)"].filter { !$0.isEmpty }.joined(separator: " · "))
+          Text([model.info.name, model.info.area, "直播间 \(model.info.id)"].filter { !$0.isEmpty }.joined(separator: " | "))
             .font(.caption).foregroundStyle(.secondary).lineLimit(1)
         }
         Spacer(minLength: 8)
         if !compact { roomActions }
-        Button {
-          #if os(iOS)
-          model.stop(); store.liveRoom = nil
-          #else
-          dismiss()
-          #endif
-        } label: {
-          Image(systemName: "xmark").frame(width: 20, height: 20)
-        }.moduleControl().accessibilityLabel("关闭直播间").keyboardShortcut(.cancelAction)
+        if inlineClose { closeRoomButton }
       }
       if compact { HStack { roomActions; Spacer() } }
     }.buttonStyle(.appGlassButton).controlSize(.regular)
@@ -588,7 +592,6 @@ struct CatalogLivePlayer: View {
   @ViewBuilder private var fullscreenButton: some View {
     #if os(iOS)
     Button {
-      orientation.remember()
       model.fullscreen = true
     } label: { Label("全屏", systemImage: "arrow.up.left.and.arrow.down.right") }
       .buttonStyle(.appGlassButton).moduleControl().fixedSize()
@@ -625,10 +628,6 @@ struct CatalogLivePlayer: View {
         Spacer()
       }.foregroundStyle(.white)
     }.statusBarHidden()
-      .background(MobilePlayerWindowReader(orientation: orientation, requestLandscape: true))
-      .alert("无法调整屏幕方向", isPresented: Binding(get: { orientation.error != nil }, set: { if !$0 { orientation.error = nil } })) {
-        Button("好") { orientation.error = nil }
-      } message: { Text(orientation.error ?? "") }
   }
   #if DEBUG
   static var fixture: URL? {
@@ -664,7 +663,7 @@ struct CatalogLivePlayer: View {
         Spacer()
         Button("重连") { Task { await model.connectChat() } }.buttonStyle(.appGlassButton)
       }
-      Text(model.chatStatus + (model.popularity > 0 ? " · 人气 \(model.popularity.formatted(.number.notation(.compactName)))" : ""))
+      Text(model.chatStatus + (model.popularity > 0 ? " | 人气 \(model.popularity.formatted(.number.notation(.compactName)))" : ""))
         .font(.caption).foregroundStyle(.secondary)
       ScrollViewReader { reader in
         ScrollView {
@@ -682,15 +681,25 @@ struct CatalogLivePlayer: View {
       HStack(spacing: 8) {
         TextField(store.account == nil ? "登录后发送弹幕" : "发送弹幕", text: $model.draft)
           .textFieldStyle(.roundedBorder).onSubmit { Task { await model.send() } }.disabled(store.account == nil)
+          .keyboardDismissButton("live-danmaku")
         Button("发送") { Task { await model.send() } }.buttonStyle(.appGlassProminent)
           .disabled(store.account == nil || model.sending || model.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || model.draft.count > 100)
       }
       if let message = model.actionMessage { Text(message).font(.caption).foregroundStyle(.secondary) }
     }.padding(16).background(.regularMaterial, in: .rect(cornerRadius: AppMetrics.cardRadius))
   }
-  private var website: some View {
+  @ViewBuilder private var website: some View {
     let target = WebTarget(url: URL(string: "https://live.bilibili.com/\(model.info.id)")!, title: "直播间")
-    return VStack(spacing: 0) {
+    #if os(iOS)
+    if DuoDevice.isSupported {
+      MobileWebPage(store: store, target: target, closeTitle: "返回原生直播间")
+    } else { websiteWithHeader(target) }
+    #else
+    websiteWithHeader(target)
+    #endif
+  }
+  private func websiteWithHeader(_ target: WebTarget) -> some View {
+    VStack(spacing: 0) {
       HStack { Text("网页直播间").font(.headline); Spacer(); Button("返回原生直播间") { showWebsite = false } }.padding(12)
       #if os(macOS)
       OfficialWebPanel(target: target, api: store.api)
@@ -698,7 +707,6 @@ struct CatalogLivePlayer: View {
       MobileWebPage(store: store, target: target)
       #endif
     }.frame(minWidth: 320, idealWidth: 1180, minHeight: 500, idealHeight: 760)
-      .onAppear { model.player.pause() }
   }
 }
 

@@ -1,15 +1,32 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
+extension View {
+  func settingDescription(_ description: String) -> some View {
+    #if os(iOS)
+    let spacing: CGFloat = 10
+    let bottomInset: CGFloat = 6
+    #else
+    let spacing: CGFloat = 5
+    let bottomInset: CGFloat = 0
+    #endif
+    return VStack(alignment: .leading, spacing: spacing) {
+      self
+      Text(description)
+        .font(.caption).foregroundStyle(.secondary)
+        .fixedSize(horizontal: false, vertical: true)
+    }
+    .padding(.bottom, bottomInset)
+  }
+}
+
 struct RecommendationKeywordField: View {
   @Binding var keywords: String
   var body: some View {
-    VStack(alignment: .leading, spacing: 6) {
-      TextField("推荐屏蔽关键词", text: $keywords)
-        .textFieldStyle(.roundedBorder)
-      Text("用逗号分隔，匹配推荐视频的标题与 UP 主。")
-        .font(.caption).foregroundStyle(.secondary)
-    }
+    TextField("推荐屏蔽关键词", text: $keywords)
+      .textFieldStyle(.roundedBorder)
+      .keyboardDismissButton("recommendation-keywords")
+      .settingDescription("用逗号分隔，匹配推荐视频的标题与 UP 主。")
   }
 }
 
@@ -19,14 +36,15 @@ struct SettingsTransferButtons: View {
   @State private var document: SettingsTransfer?
   @State private var message = ""
   var body: some View {
-    HStack {
-      Button("导出设置…") { document = SettingsTransfer.snapshot(); exporting = true }
-      Button("导入设置…") { importing = true }
-    }.buttonStyle(.appGlassButton)
-    Text("迁移外观、首页、播放和弹幕偏好。账号请在新设备扫码登录。")
-      .font(.caption).foregroundStyle(.secondary)
-    if !message.isEmpty { Text(message).font(.caption) }
-    Color.clear.frame(height: 0)
+    VStack(alignment: .leading, spacing: 5) {
+      HStack {
+        Button("导出设置…") { document = SettingsTransfer.snapshot(); exporting = true }
+        Button("导入设置…") { importing = true }
+      }
+      .buttonStyle(.appGlassButton)
+      .settingDescription("迁移外观、首页、播放和弹幕偏好。账号请在新设备扫码登录。")
+      if !message.isEmpty { Text(message).font(.caption) }
+    }
       .fileExporter(isPresented: $exporting, document: document, contentType: .json,
         defaultFilename: "Bilibili NEXT Settings") { result in
           switch result {
@@ -54,25 +72,36 @@ struct SettingsTransfer: FileDocument, Codable {
   var schema = 1
   var switches: [String: Bool]
   var strings: [String: String]
-  private static let switchKeys = ["interfaceAnimations", "autoLoadMore", "refreshHomeOnReturn",
+  var feedCardWidth: Double?
+  private static let switchKeys = ["interfaceAnimations", "autoLoadMore", "refreshHomeOnReturn", "homePullToRefresh",
     "autoPlay", "autoPlayParts", "autoPlayNext", "rememberPosition", "showRelatedVideos",
     "danmakuEnabled", "continuePlaybackOnReturn", "automaticPictureInPicture",
-    "showNavigationMiniPlayer", "showScrollMiniPlayer", "compactDesktopFeed"]
+    "showNavigationMiniPlayer", "showScrollMiniPlayer", "compactDesktopFeed",
+    "feedFeatureCards", "displayCreatorUID", "offerURLRepairs", "seatVideoReflectionEnabled"]
   private static let stringChoices: [String: Set<String>] = [
     "appearance": ["system", "light", "dark"], "videoCodecPreference": ["auto", "av1", "hevc"],
     "glassStyle": ["clear", "regular"], "appTheme": ["original", "light", "dark", "system"],
+    DuoBarPage.playback.rawValue: ["side", "top"], DuoBarPage.other.rawValue: ["side", "top"],
+    "replyLinkAction": ["ask", "system", "reader"],
   ]
   static func snapshot(_ defaults: UserDefaults = .standard) -> Self {
-    let switches = Dictionary(uniqueKeysWithValues: switchKeys.compactMap { key in
+    var switches = Dictionary(uniqueKeysWithValues: switchKeys.compactMap { key in
       (defaults.object(forKey: key) as? Bool).map { (key, $0) }
     })
+    switches["homePullToRefresh"] = switches["homePullToRefresh"] ?? true
     let strings = Dictionary(uniqueKeysWithValues: (Array(stringChoices.keys) + ["recommendationBlockedKeywords"]).compactMap { key in
       defaults.string(forKey: key).map { (key, $0) }
     })
-    return Self(switches: switches, strings: strings)
+    let width = defaults.object(forKey: "feedCardWidth") as? Double
+    let legacy = defaults.object(forKey: "mobileHomeColumns") as? Int
+    let effectiveWidth = width.flatMap { $0 >= 0 ? $0 : nil } ?? legacy.map(AdaptiveFeedLayout.migratedWidth(columns:))
+    return Self(switches: switches, strings: strings, feedCardWidth: effectiveWidth)
   }
   func apply(_ defaults: UserDefaults = .standard) throws {
     guard schema == 1 else { throw BiliError(text: "不支持此设置文件版本") }
+    if let feedCardWidth, feedCardWidth == 0 || AdaptiveFeedLayout.widthRange.contains(feedCardWidth) {
+      defaults.set(feedCardWidth, forKey: "feedCardWidth")
+    }
     for (key, value) in switches where Self.switchKeys.contains(key) { defaults.set(value, forKey: key) }
     for (key, value) in strings {
       if Self.stringChoices[key]?.contains(value) == true ||
@@ -81,7 +110,8 @@ struct SettingsTransfer: FileDocument, Codable {
       }
     }
   }
-  init(switches: [String: Bool], strings: [String: String]) {
+  init(switches: [String: Bool], strings: [String: String], feedCardWidth: Double? = nil) {
+    self.feedCardWidth = feedCardWidth
     self.switches = switches
     self.strings = strings
   }
@@ -106,6 +136,23 @@ extension Array where Element == Video {
       !terms.contains { term in
         video.title.localizedCaseInsensitiveContains(term) || video.author.localizedCaseInsensitiveContains(term)
       }
+    }
+  }
+}
+
+enum DuoBarPlacement: String {
+  case side, top
+}
+
+enum DuoBarPage: String, CaseIterable {
+  case playback = "duoPlaybackBarPlacement"
+  case other = "duoOtherBarPlacement"
+
+  static func migrateLegacyPlacement(in defaults: UserDefaults) {
+    guard let stored = defaults.string(forKey: "duoBarPlacement"),
+      let previous = DuoBarPlacement(rawValue: stored) else { return }
+    for page in allCases where defaults.object(forKey: page.rawValue) == nil {
+      defaults.set(previous.rawValue, forKey: page.rawValue)
     }
   }
 }
@@ -192,6 +239,13 @@ struct BrowsePreferences: Equatable {
       && (page != .recommend || showRecommended) && (page != .popular || showPopular)
   }
   var visible: [StartPage] { order.filter { allows($0) } }
+
+  var regionEntryPage: StartPage {
+    if allows(.live) { return .live }
+    return visible.first { $0 == .bangumi || $0 == .cinema } ?? .regions
+  }
+
+  var homeStart: StartPage { resolvedStart == .regions ? regionEntryPage : resolvedStart }
   #if os(macOS)
   var sidebarPages: [StartPage] { visible.filter(\.isSidebarPage) }
   func movingSidebarPage(_ page: StartPage, by delta: Int) -> [StartPage] {
@@ -250,6 +304,16 @@ struct BrowsePreferenceFields: View {
   #endif
   private var navigation = NavigationCustomization()
   @AppStorage("refreshHomeOnReturn") private var refresh = false
+  #if os(iOS)
+  @AppStorage("homePullToRefresh") private var pullToRefresh = true
+  #endif
+  private var navigationHelp: String {
+    #if os(macOS)
+    "可隐藏和调整内容导航顺序。消息、观看记录、收藏、稍后再看和下载统一从个人中心进入。设置入口始终保留。"
+    #else
+    "可隐藏项目或调整组内顺序。手机底栏按各组第一个项目的位置排序。设置与登录入口始终保留，隐藏启动页后优先打开观看记录。"
+    #endif
+  }
   private var customizablePages: [StartPage] {
     #if os(macOS)
     navigation.preferences.order.filter(\.isSidebarPage)
@@ -269,10 +333,15 @@ struct BrowsePreferenceFields: View {
     Picker("启动时打开", selection: navigation.$start) {
       ForEach(navigation.preferences.visible) { Text($0.title).tag($0.rawValue) }
     }.accessibilityIdentifier("start-page")
-    Toggle("返回首页时自动刷新", isOn: $refresh).accessibilityIdentifier("refresh-home-on-return")
-    Text("关闭时保留推荐列表和浏览位置；开启后返回推荐首页会刷新并回到顶部。热门和分区不受影响。")
-      .font(.caption).foregroundStyle(.secondary)
-    DisclosureGroup("自定义导航项目") {
+    Toggle("返回首页时自动刷新", isOn: $refresh)
+      .accessibilityIdentifier("refresh-home-on-return")
+      .settingDescription("关闭时保留推荐列表和浏览位置。开启后，返回推荐首页会刷新并回到顶部。此选项仅用于推荐首页。")
+    #if os(iOS)
+    Toggle("信息流下拉刷新", isOn: $pullToRefresh)
+      .accessibilityIdentifier("home-pull-to-refresh")
+      .settingDescription("在推荐、热门、分区和动态列表顶部下拉可刷新内容。关闭后仍可点刷新按钮。")
+    #endif
+    DisclosureGroup {
       VStack(alignment: .leading, spacing: 8) {
         ForEach(customizablePages) { page in
           HStack(spacing: 8) {
@@ -290,17 +359,18 @@ struct BrowsePreferenceFields: View {
           }.buttonStyle(.borderless)
         }
       }.padding(.vertical, 8).interfaceAnimation(navigation.preferences.order)
+    } label: {
+      Text("自定义导航项目")
+        .settingDescription(navigationHelp)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("自定义导航项目")
+        .accessibilityHint(Text(navigationHelp))
     }
-    #if os(macOS)
-    Text("可隐藏和调整内容导航顺序。消息、观看记录、收藏、稍后再看和下载统一从个人中心进入；设置入口始终保留。")
-      .font(.caption).foregroundStyle(.secondary)
-    #else
-    Text("可隐藏或调整每组内的顺序；手机底栏按各组第一个项目的位置排序。设置与登录入口始终保留，隐藏启动页后优先打开观看记录。")
-      .font(.caption).foregroundStyle(.secondary)
-    #endif
     Button("恢复首页与导航默认设置") {
       navigation.reset(); refresh = false
-      #if os(macOS)
+      #if os(iOS)
+      pullToRefresh = true
+      #elseif os(macOS)
       sidebarMode = .icons
       #endif
     }
@@ -312,12 +382,17 @@ struct BrowsePreferenceFields: View {
 @MainActor @Observable final class BrowsePosition {
   var offset: CGFloat = 0
   var resetRevision = 0
-  func reset() { offset = 0; resetRevision += 1 }
+  func move(to offset: CGFloat) {
+    self.offset = max(0, offset)
+    resetRevision += 1
+  }
+  func reset() { move(to: 0) }
 }
 
 struct RememberedScroll: ViewModifier {
   @Bindable var memory: BrowsePosition
   var tracking = true
+  var onOffsetChange: ((CGFloat) -> Void)?
   @State private var position = ScrollPosition(y: 0)
   @State private var userScrolling = false
   func body(content: Content) -> some View {
@@ -327,6 +402,7 @@ struct RememberedScroll: ViewModifier {
       }
       .onScrollGeometryChange(for: CGFloat.self) { max(0, $0.contentOffset.y + $0.contentInsets.top) } action: { _, y in
         if tracking && userScrolling { memory.offset = y }
+        onOffsetChange?(y)
       }
       .onAppear { restore() }
       .onChange(of: memory.resetRevision) { restore() }

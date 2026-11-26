@@ -8,6 +8,8 @@ import plistlib
 ROOT = Path(__file__).resolve().parent.parent
 APP = ROOT / 'Apps/iOS'
 SHARED = '''BrowsePreferences PlaybackSequence InterfaceMotion PlatformMaterials ContentCatalog LiveRoom API BiliNetworkPolicy AppCoinAuthorization LoginRestoration Community VideoActions OfficialChallenge CommentPage CommentText CommentVideoLink VideoExtras VideoPreview SearchFeatures Regions AccountHistory MessageShare NativeSpace DynamicPublishing Messaging ImageUpload WatchHistorySync AppDateFormat ThumbnailCache TaskDeadline Player PlaybackProgressDeadline CDNSelection ParallelVideoStream PlaybackDiskCache VideoSignalling MP4Compatibility DanmakuModels Downloads DownloadPiece DownloadPublication NotificationModels EmojiPicker ConversationTimeline DanmakuLayout DanmakuCloudRules DanmakuTextBitmap DanmakuSettings BiliImageURL DynamicAttachment BAS SVGPath SpecialDanmaku'''.split()
+SHARED += ['AdaptiveFeedLayout', 'PlayerRegionGeometry', 'ReplyLinks', 'CreatorIdentity',
+           'DynamicProse', 'EmotePlayback', 'ProseText']
 
 def uid(key):
     return hashlib.sha256(key.encode()).hexdigest()[:24].upper()
@@ -39,8 +41,10 @@ for lib in libs:
 add('package', 'isa = XCLocalSwiftPackageReference; relativePath = ../../Vendor/BiliKitCore;')
 add('ui-ref', 'isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UITests/MobileSmokeTests.swift; sourceTree = SOURCE_ROOT;')
 add('ui-build', f'isa = PBXBuildFile; fileRef = {uid("ui-ref")};')
+add('home-test-ref', 'isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UITests/HomePostureTests.swift; sourceTree = SOURCE_ROOT;')
+add('home-test-build', f'isa = PBXBuildFile; fileRef = {uid("home-test-ref")};')
 add('ui-product', 'isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = BilibiliNEXTUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR;')
-add('ui-sources', f'isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = ({uid("ui-build")},); runOnlyForDeploymentPostprocessing = 0;')
+add('ui-sources', f'isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = ({uid("ui-build")},{uid("home-test-build")},); runOnlyForDeploymentPostprocessing = 0;')
 add('ui-proxy', f'isa = PBXContainerItemProxy; containerPortal = {uid("project")}; proxyType = 1; remoteGlobalIDString = {uid("target")}; remoteInfo = BilibiliNEXT;')
 add('ui-dependency', f'isa = PBXTargetDependency; target = {uid("target")}; targetProxy = {uid("ui-proxy")};')
 add('ui-target', f'isa = PBXNativeTarget; buildConfigurationList = {uid("ui-configs")}; buildPhases = ({uid("ui-sources")},); buildRules = (); dependencies = ({uid("ui-dependency")},); name = BilibiliNEXTUITests; productName = BilibiliNEXTUITests; productReference = {uid("ui-product")}; productType = "com.apple.product-type.bundle.ui-testing";')
@@ -49,7 +53,7 @@ for config in ['Debug', 'Release']:
 add('ui-configs', f'isa = XCConfigurationList; buildConfigurations = ({uid("ui-Debug")},{uid("ui-Release")},); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release;')
 add('product', 'isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = "BilibiliNEXT.app"; sourceTree = BUILT_PRODUCTS_DIR;')
 add('products', f'isa = PBXGroup; children = ({uid("product")},{uid("ui-product")},); name = Products; sourceTree = "<group>";')
-refs = [uid("ui-ref")] + [uid('ref:'+p) for p, _ in sources] + [uid('ref:'+p) for p, _, _ in resources]
+refs = [uid("ui-ref"), uid("home-test-ref")] + [uid('ref:'+p) for p, _ in sources] + [uid('ref:'+p) for p, _, _ in resources]
 add('group', f'isa = PBXGroup; children = ({",".join(refs)},{uid("products")},); sourceTree = "<group>";')
 add('sources', 'isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = ('+','.join(uid('build:'+p) for p,_ in sources)+',); runOnlyForDeploymentPostprocessing = 0;')
 add('resources', 'isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = ('+','.join(uid('build:'+p) for p,_,_ in resources)+',); runOnlyForDeploymentPostprocessing = 0;')
@@ -62,6 +66,8 @@ for config in ['Debug','Release']:
         values = dict(values)
         if config == 'Debug':
             values.update({'SWIFT_OPTIMIZATION_LEVEL':'-Onone', 'SWIFT_ACTIVE_COMPILATION_CONDITIONS':'DEBUG $(inherited)', 'DEBUG_INFORMATION_FORMAT':'dwarf'})
+            if scope == 'project':
+                values['ONLY_ACTIVE_ARCH'] = 'YES'
         else:
             values.update({'SWIFT_OPTIMIZATION_LEVEL':'-O', 'DEBUG_INFORMATION_FORMAT':'dwarf-with-dsym'})
         body = ' '.join(f'{k} = {quote(v)};' for k,v in values.items())

@@ -21,10 +21,11 @@ struct DanmakuFilteringControls: View {
       toggle("人物防挡", $personAvoidance)
       #endif
       toggle("合并短时间内重复弹幕", $deduplicate)
-      Text("屏蔽词 · 每行一个").font(.caption).foregroundStyle(.secondary)
+      Text("屏蔽词 | 每行一个").font(.caption).foregroundStyle(.secondary)
       TextEditor(text: $blocked).font(.body).frame(height: 64)
         .scrollContentBackground(.hidden).padding(6).appGlass(10)
         .accessibilityLabel("弹幕屏蔽词")
+        .keyboardDismissButton("danmaku-blocked-words")
       Text("应用于普通弹幕，高级弹幕保留作者布局。").font(.caption).foregroundStyle(.secondary)
     }.toggleStyle(.switch)
   }

@@ -26,6 +26,64 @@ import UniformTypeIdentifiers
   try content.write(to: url, options: .atomic)
   return url
 }
+private enum CommentContentSpace { case origin }
+
+@MainActor @Observable final class CommentScrollLocation {
+  var pastHeader = false
+  var headerOffset: CGFloat? { didSet { updateVisibility() } }
+  @ObservationIgnored var scrollOffset: CGFloat = 0 { didSet { updateVisibility() } }
+  private func updateVisibility() {
+    let passed = headerOffset.map { scrollOffset > $0 + 48 } ?? false
+    if pastHeader != passed { pastHeader = passed }
+  }
+}
+
+private extension EnvironmentValues {
+  @Entry var commentScrollLocation: CommentScrollLocation? = nil
+}
+
+extension View {
+  func commentScrollContent() -> some View { coordinateSpace(name: CommentContentSpace.origin) }
+}
+
+private struct CommentSectionStart: ViewModifier {
+  @Environment(\.commentScrollLocation) private var location
+
+  func body(content: Content) -> some View {
+    content
+      .onGeometryChange(for: CGFloat.self) { $0.frame(in: .named(CommentContentSpace.origin)).minY } action: {
+        location?.headerOffset = max(0, $0)
+      }
+  }
+}
+
+struct CommentBackToTop: ViewModifier {
+  var memory: BrowsePosition?
+  var playerLocation: CommentScrollLocation?
+  var showsOverlay = true
+  @State private var localMemory = BrowsePosition()
+  @State private var localLocation = CommentScrollLocation()
+
+  func body(content: Content) -> some View {
+    let scroll = memory ?? localMemory
+    let location = playerLocation ?? localLocation
+    content
+      .environment(\.commentScrollLocation, location)
+      .modifier(RememberedScroll(memory: scroll, onOffsetChange: { location.scrollOffset = $0 }))
+      .overlay(alignment: .bottomTrailing) {
+        if showsOverlay && location.pastHeader {
+          Button { if let top = location.headerOffset { scroll.move(to: top) } } label: {
+            Image(systemName: "arrow.up.to.line").font(.headline)
+              .frame(width: 44, height: 44)
+              .appGlassEffect(.regular, in: .circle)
+          }
+          .buttonStyle(.plain).padding(10)
+          .accessibilityLabel("回到评论顶部").accessibilityIdentifier("comments-back-to-top")
+        }
+      }
+  }
+}
+
 struct MobileComments: View {
   @Bindable var store: Store
   let aid: Int
@@ -35,7 +93,7 @@ struct MobileComments: View {
   var body: some View {
     LazyVStack(alignment: .leading, spacing: 18) {
       HStack {
-        Text(model.hasLoadedCount ? "评论 \(model.count ?? 0)" : "评论").font(.headline)
+        Text(model.hasLoadedCount ? "评论 \(model.count)" : "评论").font(.headline)
         Spacer()
         Picker("排序", selection: $model.sort) {
           Text("最热").tag(1)
@@ -51,7 +109,7 @@ struct MobileComments: View {
         if reply.count > (model.expanded[reply.id] ?? reply.children).count
           && model.childHasMore[reply.id] != false
         {
-          Button(model.childLoading.contains(reply.id) ? "加载中" : "共 \(reply.count) 条回复 · 展开更多") {
+          Button(model.childLoading.contains(reply.id) ? "加载中" : "共 \(reply.count) 条回复 | 展开更多") {
             Task { await model.children(reply, aid: aid, api: store.api) }
           }.disabled(model.childLoading.contains(reply.id))
         }
@@ -74,7 +132,8 @@ struct MobileComments: View {
       if !model.loading && model.items.isEmpty && model.error == nil {
         Text("还没有评论").foregroundStyle(.secondary)
       }
-    }.task(id: "\(type):\(aid)") { model.loadIfNeeded(aid: aid, type: type, api: store.api) }
+    }.modifier(CommentSectionStart())
+      .task(id: "\(type):\(aid)") { model.loadIfNeeded(aid: aid, type: type, api: store.api) }
 
       .sheet(isPresented: Binding(get: { model.replyingTo != nil }, set: { if !$0 { model.replyingTo = nil } })) {
         MobileReplyComposerSheet(store: store, aid: aid, model: model)
@@ -103,6 +162,7 @@ struct MobileCommentComposer: View {
         .lineLimit(2...6).textFieldStyle(.plain).padding(12)
         .appGlassEffect(.regular, in: .rect(cornerRadius: AppMetrics.panelRadius)).disabled(model.sending)
         .accessibilityIdentifier("comment-draft")
+        .keyboardDismissButton("comment-draft")
       let composeLayout =
         textSize.isAccessibilitySize
         ? AnyLayout(VStackLayout(alignment: .leading, spacing: 12)) : AnyLayout(HStackLayout())
@@ -181,10 +241,10 @@ struct MobileReplyComposerSheet: View {
   @Bindable var model: Comments
   @Environment(\.dismiss) private var dismiss
   var body: some View {
-    NavigationStack {
+    MobileSheetNavigationStack {
       ScrollView { MobileCommentComposer(store: store, aid: aid, model: model).padding() }
         .navigationTitle("回复评论").navigationBarTitleDisplayMode(.inline)
-        .toolbar { ToolbarItem(placement: .cancellationAction) { Button("收起") { dismiss() } } }
+        .toolbar { ToolbarItem(placement: .duoSheetAction(.cancellationAction)) { Button("收起", sheetSymbol: "chevron.down") { dismiss() } } }
     }.presentationDetents([.medium, .large]).presentationDragIndicator(.visible)
       .onChange(of: model.replyingTo?.id) { if model.replyingTo == nil { dismiss() } }
   }
@@ -197,18 +257,37 @@ struct MobileReply: View {
   let aid: Int
   @State private var gallery: GalleryTarget?
   @State private var deleting = false
+  @State private var textPanel: ReplyTextPanel?
+  @AppStorage("offerURLRepairs") private var offerRepairs = true
+  private var visibleLinks: [ReplyLink] { offerRepairs ? reply.links : reply.links.filter { !$0.needsReview } }
+  @ViewBuilder private var copyActions: some View {
+    Button("复制评论") { UIPasteboard.general.string = reply.message }
+    Button("选择复制") { textPanel = .text(reply.message) }
+    let links = reply.links.filter { $0.originalURL != nil }
+    if links.count == 1, let address = links.first?.originalURL {
+      Button("复制链接") { UIPasteboard.general.string = address }
+    } else if !links.isEmpty {
+      Menu("复制链接") {
+        ForEach(links) { link in
+          Button(link.original) { UIPasteboard.general.string = link.originalURL }
+        }
+      }
+    }
+    let candidates = visibleLinks.filter(\.needsReview)
+    if candidates.count == 1, let candidate = candidates.first {
+      Button("查看并编辑候选") { textPanel = .inspect(candidate) }
+    } else if !candidates.isEmpty {
+      Menu("查看并编辑候选") {
+        ForEach(candidates) { link in Button(link.original) { textPanel = .inspect(link) } }
+      }
+    }
+  }
   var body: some View {
     HStack(alignment: .top, spacing: 12) {
-      MobileProfileLink(store: store, mid: reply.mid) {
-        MobileAvatar(url: reply.face).frame(width: 34, height: 34).clipShape(.circle)
-      }.buttonStyle(.plain)
       VStack(alignment: .leading, spacing: 10) {
-        HStack(alignment: .firstTextBaseline, spacing: 8) {
-          MobileProfileLink(store: store, mid: reply.mid) {
-            Text(reply.name).font(.subheadline.weight(.medium)).foregroundStyle(.primary).lineLimit(
-              1)
-          }.buttonStyle(.plain)
-          if reply.mid == store.playback.detail?.ownerID {
+        HStack(alignment: .center, spacing: 8) {
+          CreatorBadge(store: store, mid: reply.mid, name: reply.name, avatar: reply.face, size: 34)
+          if reply.mid > 0, reply.mid == store.playback.detail?.ownerID {
             Text("UP主").font(.caption2.weight(.semibold)).foregroundStyle(biliPink)
           }
           Spacer(minLength: 8)
@@ -225,18 +304,38 @@ struct MobileReply: View {
             .font(.caption).monospacedDigit()
           }.buttonStyle(.plain).foregroundStyle(reply.liked ? biliPink : .secondary)
         }.frame(minHeight: 34)
-        CommentText(content: reply.textContent).frame(maxWidth: .infinity, alignment: .leading)
+        ProseText(prose: reply.textContent.prose, allowsInlineSelection: false)
+          .frame(maxWidth: .infinity, alignment: .leading)
+          .accessibilityIdentifier("reply-message-\(reply.id)")
+          .accessibilityActions { copyActions }
+        if !reply.mentions.isEmpty {
+          ScrollView(.horizontal) {
+            HStack(spacing: 12) {
+              ForEach(reply.mentions, id: \.name) { mention in
+                MobileProfileLink(store: store, mid: mention.id) {
+                  Text(mention.name)
+                }.buttonStyle(.plain).foregroundStyle(biliPink)
+                  .contextMenu {
+                    Text("UID: " + String(mention.id))
+                    Button("复制 UID") { UIPasteboard.general.string = String(mention.id) }
+                  }
+              }
+            }
+          }.font(.caption)
+        }
+        ReplyLinkButtons(reply: reply, links: visibleLinks, sheet: $textPanel)
         ForEach(reply.videoLinks, id: \.url) { link in CommentVideoCard(link: link, store: store) }
         if !reply.pictures.isEmpty {
           ScrollView(.horizontal) {
             HStack(spacing: 8) {
-              ForEach(reply.pictures, id: \.self) { picture in
+              ForEach(reply.pictures.indices, id: \.self) { index in
+                let picture = reply.pictures[index]
                 Button {
                   gallery = GalleryTarget(url: picture)
                 } label: {
                   Thumbnail(url: picture).frame(width: 108, height: 108).clipShape(
                     .rect(cornerRadius: 10))
-                }.buttonStyle(.plain)
+                }.buttonStyle(.plain).accessibilityLabel("查看评论图片 \(index + 1)")
               }
             }
           }
@@ -251,11 +350,13 @@ struct MobileReply: View {
             .foregroundStyle(.secondary).frame(minWidth: 44, minHeight: 32)
         }
       }.frame(maxWidth: .infinity, alignment: .leading)
-    }.contextMenu {
-      Button("复制") { UIPasteboard.general.string = reply.message }
+    }.contentShape(.rect).contextMenu {
+      copyActions
+      if reply.mid > 0 { Button("复制 UID") { UIPasteboard.general.string = String(reply.mid) } }
       Button("回复") { model.replyingTo = reply }
-      if reply.mid == store.account?.mid { Button("删除", role: .destructive) { deleting = true } }
+      if reply.mid > 0, reply.mid == store.account?.mid { Button("删除", role: .destructive) { deleting = true } }
     }
+    .sheet(item: $textPanel) { $0.content }
     .sheet(item: $gallery) { MobileGallery(target: $0) }
     .confirmationDialog("删除自己的评论？", isPresented: $deleting, titleVisibility: .visible) {
       Button("删除", role: .destructive) {
@@ -283,7 +384,7 @@ struct MobileGallery: View {
   @State private var retry = 0
   @Environment(\.dismiss) private var dismiss
   var body: some View {
-    NavigationStack {
+    MobileSheetNavigationStack {
       ZStack {
         Color.black.ignoresSafeArea()
         if let image {
@@ -298,30 +399,23 @@ struct MobileGallery: View {
         }
       }
       .toolbar {
-        ToolbarItem(placement: .topBarLeading) { Button("完成") { dismiss() } }
+        ToolbarItem(placement: .duoSheetAction(.topBarLeading)) {
+          Button("完成", sheetSymbol: "checkmark") { dismiss() }.accessibilityIdentifier("gallery-done")
+        }
         ToolbarItem(placement: .topBarTrailing) {
-          if let file { ShareLink(item: file) { Image(systemName: "square.and.arrow.up") } }
+          if let file {
+            ShareLink(item: file) { Label("分享图片", systemImage: "square.and.arrow.up") }
+              .labelStyle(.iconOnly).accessibilityIdentifier("gallery-share")
+          }
         }
       }
       .task(id: "\(target.url):\(retry)") {
         error = nil
-        #if DEBUG
-          if MobileUIFixture.enabled && target.url == "fixture:gallery" {
-            image = MobileUIFixture.image
-            return
-          }
-        #endif
         do {
-          guard let url = BiliImageURL.parse(target.url) else { throw BiliError(text: "图片地址无效") }
-          var request = URLRequest(url: url)
-          request.setValue("https://www.bilibili.com/", forHTTPHeaderField: "Referer")
-          let (data, response) = try await URLSession.shared.data(for: request)
+          let (data, ext) = try await loadImage()
           try Task.checkCancellation()
-          guard (response as? HTTPURLResponse)?.statusCode == 200, data.count < 30 * 1024 * 1024,
-            let decoded = UIImage(data: data)
-          else { throw BiliError(text: "图片读取失败") }
+          guard let decoded = UIImage(data: data) else { throw BiliError(text: "图片读取失败") }
           image = decoded
-          let ext = url.pathExtension.isEmpty ? "jpg" : url.pathExtension
           let destination = FileManager.default.temporaryDirectory.appendingPathComponent(
             UUID().uuidString
           ).appendingPathExtension(ext)
@@ -330,6 +424,21 @@ struct MobileGallery: View {
         } catch { if !(error is CancellationError) { self.error = error.localizedDescription } }
       }
     }.onDisappear { if let file { try? FileManager.default.removeItem(at: file) } }
+  }
+
+  private func loadImage() async throws -> (Data, String) {
+    #if DEBUG
+      if MobileUIFixture.enabled && target.url == "fixture:gallery", let data = MobileUIFixture.image.pngData() {
+        return (data, "png")
+      }
+    #endif
+    guard let url = BiliImageURL.parse(target.url) else { throw BiliError(text: "图片地址无效") }
+    var request = URLRequest(url: url)
+    request.setValue("https://www.bilibili.com/", forHTTPHeaderField: "Referer")
+    let (data, response) = try await URLSession.shared.data(for: request)
+    guard (response as? HTTPURLResponse)?.statusCode == 200, data.count < 30 * 1024 * 1024
+    else { throw BiliError(text: "图片读取失败") }
+    return (data, url.pathExtension.isEmpty ? "jpg" : url.pathExtension)
   }
 }
 struct MobileInteractionSheet: View {
@@ -351,7 +460,7 @@ struct MobileInteractionSheet: View {
   private var choice: CoinAvailability { CoinAvailability(limit: limit, coins: store.actions.relation?.coins, balance: balance) }
   private var busy: Bool { preparing || store.actions.loading || store.actions.operation != nil }
   var body: some View {
-    NavigationStack {
+    MobileSheetNavigationStack {
       Form {
         Section { Text(detail.video.title).font(.headline) }
         if kind == "favorite" {
@@ -427,21 +536,21 @@ struct MobileInteractionSheet: View {
         kind == "coin" ? "投币" : kind == "triple" ? "一键三连" : kind == "download" ? "下载" : "收藏"
       ).navigationBarTitleDisplayMode(.inline).toolbar {
         if kind == "favorite" {
-          ToolbarItem(placement: .cancellationAction) {
-            Button("取消") {
+          ToolbarItem(placement: .duoSheetAction(.cancellationAction)) {
+            Button("取消", sheetSymbol: "xmark") {
               if editor?.changes.isEmpty == false { discardChanges = true } else { dismiss() }
             }.disabled(editor?.saving == true)
           }
-          ToolbarItem(placement: .confirmationAction) {
+          ToolbarItem(placement: .duoSheetAction(.confirmationAction)) {
             Button {
               Task { await saveFavorites() }
             } label: {
-              if editor?.saving == true { ProgressView() } else { Text("完成") }
+              if editor?.saving == true { ProgressView() } else { MobileSheetActionLabel(title: "完成", systemImage: "checkmark") }
             }.disabled(editor?.loaded != true || editor?.loading == true || editor?.saving == true)
               .accessibilityIdentifier("save-favorites")
           }
         } else {
-          ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() }.disabled(store.actions.operation != nil) }
+          ToolbarItem(placement: .duoSheetAction(.confirmationAction)) { Button("完成", sheetSymbol: "checkmark") { dismiss() }.disabled(store.actions.operation != nil) }
         }
       }.task {
         await prepare()
@@ -495,6 +604,7 @@ struct MobileInteractionSheet: View {
     }
     Section("新建收藏夹") {
       TextField("名称", text: $title)
+        .keyboardDismissButton("favorite-folder-name")
       Toggle("私密", isOn: $privateFolder)
       Button("创建收藏夹") {
         Task {
@@ -613,7 +723,7 @@ struct MobileDownloadsPage: View {
               }
               VStack(alignment: .leading, spacing: 10) {
                 Text(entry.video.title).lineLimit(2)
-                Text(entry.quality + (entry.danmakuPath == nil ? "" : " · 含弹幕"))
+                Text(entry.quality + (entry.danmakuPath == nil ? "" : " | 含弹幕"))
                   .font(.caption).foregroundStyle(.secondary)
                 if !selecting {
                   HStack {
@@ -695,7 +805,7 @@ struct MobileNoticeComment: View {
   @State private var originalPage: WebTarget?
   @Environment(\.dismiss) private var dismiss
   var body: some View {
-    NavigationStack {
+    MobileSheetNavigationStack {
       ScrollViewReader { reader in
       ScrollView {
         VStack(alignment: .leading, spacing: 16) {
@@ -736,10 +846,11 @@ struct MobileNoticeComment: View {
           if let url = notice.originalPageURL {
             Button("查看原页面") { originalPage = WebTarget(url: url, title: "原页面") }
           }
-        }.padding()
-      }.onChange(of: model.sending) { if !model.sending, model.submittedText != nil { reader.scrollTo("submission", anchor: .bottom) } }
+        }.modifier(CommentSectionStart()).padding().commentScrollContent()
+      }.modifier(CommentBackToTop())
+        .onChange(of: model.sending) { if !model.sending, model.submittedText != nil { reader.scrollTo("submission", anchor: .bottom) } }
       }.navigationTitle("评论回复").navigationBarTitleDisplayMode(.inline)
-        .toolbar { ToolbarItem(placement: .cancellationAction) { Button("关闭") { dismiss() } } }
+        .toolbar { ToolbarItem(placement: .duoSheetAction(.cancellationAction)) { Button("关闭", sheetSymbol: "xmark") { dismiss() } } }
     }.presentationDetents([.medium, .large]).presentationDragIndicator(.visible)
       .task(id: retry) {
         if let target = notice.commentTarget { _ = await model.loadFocused(target, api: store.api) }

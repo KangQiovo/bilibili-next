@@ -34,9 +34,8 @@ struct Thumbnail: View {
 }
 struct MobileVideoCard: View {
   let video: Video
-  @ScaledMetric(relativeTo: .subheadline) private var titleHeight = 38
   var body: some View {
-    VStack(alignment: .leading, spacing: 8) {
+    VStack(alignment: .leading, spacing: 4) {
       Thumbnail(url: video.cover).aspectRatio(16 / 9, contentMode: .fit).clipShape(
         .rect(cornerRadius: AppMetrics.mediaRadius)
       )
@@ -50,15 +49,15 @@ struct MobileVideoCard: View {
           .background(LinearGradient(colors: [.clear, .black.opacity(0.8)], startPoint: .top, endPoint: .bottom))
           .clipShape(.rect(cornerRadius: AppMetrics.mediaRadius))
       }
-      Text(video.title).font(.subheadline.weight(.medium)).lineLimit(2).frame(
-        maxWidth: .infinity, minHeight: titleHeight, alignment: .topLeading)
+      Text(video.title).font(.subheadline.weight(.medium)).lineLimit(2)
+        .frame(maxWidth: .infinity, alignment: .leading)
       Text(video.author).lineLimit(1).font(.caption).foregroundStyle(.secondary)
       if let date = video.publishedAt {
         Text(date.formatted(.dateTime.year().month(.twoDigits).day(.twoDigits)))
           .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
           .accessibilityLabel("投稿日期：" + date.formatted(.dateTime.year().month().day()))
       }
-    }.padding(UIDevice.current.userInterfaceIdiom == .pad ? 12 : 0)
+    }.padding(UIDevice.current.userInterfaceIdiom == .pad ? 8 : 0)
       .background {
         if UIDevice.current.userInterfaceIdiom == .pad {
           RoundedRectangle(cornerRadius: AppMetrics.panelRadius).fill(.regularMaterial)
@@ -129,43 +128,11 @@ struct MobileError: View {
 struct MobileVideoGrid: View {
   let videos: [Video]
   @Bindable var store: Store
+  var featured = false
   var onRecommendationFeedback: ((Video, Int) -> Void)? = nil
-  @Environment(\.dynamicTypeSize) private var textSize
-  @Environment(\.horizontalSizeClass) private var sizeClass
-  @AppStorage("mobileHomeColumns") private var homeColumns = 0
-  private var columns: [GridItem] {
-    let spacing: CGFloat = UIDevice.current.userInterfaceIdiom == .pad ? 18 : 14
-    if textSize.isAccessibilitySize || homeColumns == 1 { return [GridItem(.flexible(), spacing: spacing)] }
-    if homeColumns == 2 { return Array(repeating: GridItem(.flexible(), spacing: spacing), count: 2) }
-    return [GridItem(.adaptive(minimum: sizeClass == .regular ? 240 : 160, maximum: 400), spacing: spacing)]
-  }
   var body: some View {
-    LazyVGrid(
-      columns: columns, alignment: .leading, spacing: 20
-    ) {
-      ForEach(videos) { video in
-        Button {
-          store.open(video.bvid)
-        } label: {
-          MobileVideoCard(video: video)
-        }.buttonStyle(InterfacePressStyle())
-          .accessibilityIdentifier("video-card-" + video.bvid)
-          .contextMenu {
-            if let onRecommendationFeedback {
-              Button("不感兴趣", systemImage: "hand.thumbsdown") { onRecommendationFeedback(video, 1) }
-              Button("不想看此 UP 主", systemImage: "person.slash") { onRecommendationFeedback(video, 4) }
-            }
-            Button("播放", systemImage: "play") { store.open(video.bvid) }
-            Button("复制链接", systemImage: "link") {
-              UIPasteboard.general.string = "https://www.bilibili.com/video/" + video.bvid
-            }
-            Button("稍后再看", systemImage: "text.badge.plus") {
-              Task { await addLater(video, store: store) }
-            }
-            Link("在官网打开", destination: URL(string: "https://www.bilibili.com/video/" + video.bvid)!)
-          }
-      }
-    }
+    AdaptiveVideoGrid(videos: videos, store: store, featured: featured,
+                      onRecommendationFeedback: onRecommendationFeedback)
   }
 }
 @MainActor func addLater(_ video: Video, store: Store) async {
@@ -185,51 +152,65 @@ struct MobileVideoGrid: View {
   } catch { store.message = error.localizedDescription }
 }
 struct MobileVideoList: View {
+  @Environment(\.isHomeFeed) private var isHomeFeed
+  @Environment(\.insideMobilePlayer) private var insidePlayer
+  var featured: Bool
   let title: String
   var refreshOnReturn: Bool
   var showsNavigationTitle: Bool
   @Bindable var store: Store
   let loader: @MainActor (Int) async throws -> [Video]
   @State private var model: VideoListModel
+  @State private var pulling = false
   @AppStorage("autoLoadMore") private var autoLoadMore = true
   @AppStorage("recommendationBlockedKeywords") private var blockedKeywords = ""
   init(
     title: String, store: Store, model: VideoListModel? = nil, refreshOnReturn: Bool = false,
-    showsNavigationTitle: Bool = true,
+    showsNavigationTitle: Bool = true, featured: Bool = false,
     loader: @escaping @MainActor (Int) async throws -> [Video]
   ) {
     self.title = title
     self.refreshOnReturn = refreshOnReturn
     self.showsNavigationTitle = showsNavigationTitle
+    self.featured = featured
     self.store = store
     self.loader = loader
     _model = State(initialValue: model ?? VideoListModel())
   }
   var body: some View {
+    let visibleItems = refreshOnReturn ? model.items.excludingRecommendationKeywords(blockedKeywords) : model.items
     ScrollView {
       LazyVStack(spacing: 20) {
-        MobileVideoGrid(videos: refreshOnReturn ? model.items.excludingRecommendationKeywords(blockedKeywords) : model.items, store: store,
+        MobileVideoGrid(videos: visibleItems, store: store, featured: featured,
           onRecommendationFeedback: refreshOnReturn ? { video, reason in
             Task { await recommendationFeedback(video, reason: reason) }
           } : nil)
-        if model.loading { ProgressView("正在加载").padding() }
+        if model.loading && !pulling { ProgressView("正在加载").padding() }
         if let error = model.error {
           MobileError(text: error) {
             Task { await model.load(reset: model.items.isEmpty || !model.hasMore, loader: loader) }
           }
         }
-        if model.items.isEmpty && !model.loading && model.error == nil {
-          ContentUnavailableView("暂无内容", systemImage: "play.rectangle")
+        if visibleItems.isEmpty && !model.loading && model.error == nil {
+          ContentUnavailableView(model.items.isEmpty ? "暂无内容" : "当前推荐均已被关键词过滤",
+                                 systemImage: "play.rectangle")
         }
-        if !model.items.isEmpty && model.hasMore && !model.loading {
+        if model.loadedAt != nil && model.hasMore && !model.loading && model.error == nil {
           Button("加载更多") { Task { await model.load(loader: loader) } }.buttonStyle(.appGlassButton).padding()
-            .onAppear { if autoLoadMore { Task { await model.load(loader: loader) } } }
+            .onAppear { if autoLoadMore && !visibleItems.isEmpty { Task { await model.load(loader: loader) } } }
         }
       }.padding(16).background {
-        MobileRefreshControl { await model.load(reset: true, loader: loader) }
+        MobileFeedPull(respectsPreference: isHomeFeed, pulling: $pulling) {
+          await model.load(reset: true, loader: loader)
+        }
       }
-    }.scrollBounceBehavior(.always, axes: .vertical)
-      .modifier(RememberedScroll(memory: model.scroll, tracking: !store.showPlayer && !model.loading))
+    }.contentMargins(.top, isHomeFeed ? 8 : 0, for: .scrollContent)
+      .scrollClipDisabled(isHomeFeed)
+      .scrollBounceBehavior(.always, axes: .vertical)
+      .modifier(MobileRefreshIndicator(pulling: pulling))
+      .modifier(FeedScrollReader())
+      .environment(\.feedReadingMemory, model.scroll)
+      .modifier(RememberedScroll(memory: model.scroll, tracking: (insidePlayer || !store.showPlayer) && !model.loading))
       .accessibilityIdentifier("browse-list")
       .modifier(BrowseNavigationTitle(title: title, enabled: showsNavigationTitle))
       .toolbar {
@@ -260,6 +241,7 @@ struct MobileVideoList: View {
       var owner = video.ownerID ?? 0
       if reason == 4 && owner <= 0 { owner = try await store.api.detail(video.bvid).ownerID }
       try await store.api.prepareVideoInteraction()
+      guard auth == store.api.authenticationGeneration, !Task.isCancelled else { return }
       _ = try await store.api.post("/x/web-interface/feedback/dislike", [
         "app_id": "100", "platform": "5", "from_spmid": "", "spmid": "333.1007.0.0",
         "goto": "av", "id": String(aid), "mid": String(owner),
@@ -273,11 +255,56 @@ struct MobileVideoList: View {
     }
   }
 }
+struct MobileFeedPull: View {
+  var respectsPreference = true
+  @AppStorage("homePullToRefresh") private var enabled = true
+  @Binding var pulling: Bool
+  let refresh: @MainActor () async -> Void
+
+  var body: some View {
+    if !respectsPreference {
+      MobileRefreshControl(refresh: refresh)
+    } else if enabled {
+      MobileRefreshControl(indicatorInFeed: true) {
+        pulling = true
+        defer { pulling = false }
+        await refresh()
+      }
+    }
+  }
+}
+
+/// The feed owns the native spinner's row so changes to a SwiftUI scroll view's
+/// internal refresh control cannot remove it while a network request is in flight.
+struct MobileRefreshIndicator: ViewModifier {
+  let pulling: Bool
+  func body(content: Content) -> some View {
+    content.safeAreaInset(edge: .top, spacing: 0) {
+      if pulling {
+        NativeFeedSpinner().frame(maxWidth: .infinity).frame(height: 44)
+      }
+    }
+  }
+
+  private struct NativeFeedSpinner: UIViewRepresentable {
+    func makeUIView(context: Context) -> UIActivityIndicatorView {
+      let indicator = UIActivityIndicatorView(style: .medium)
+      indicator.isAccessibilityElement = true
+      indicator.accessibilityLabel = "正在刷新"
+      indicator.accessibilityIdentifier = "feed-pull-refresh-indicator"
+      indicator.startAnimating()
+      return indicator
+    }
+    func updateUIView(_ indicator: UIActivityIndicatorView, context: Context) {}
+  }
+}
+
 /// Keep the native refresh control attached to the actual scroll view, including
 /// the tablet layout where the navigation bar is hidden.
 @MainActor private struct MobileRefreshControl: UIViewRepresentable {
+  var indicatorInFeed = false
   var refresh: @MainActor () async -> Void
-  func makeCoordinator() -> Coordinator { Coordinator(refresh: refresh) }
+  func makeCoordinator() -> Coordinator { Coordinator(indicatorInFeed: indicatorInFeed, refresh: refresh) }
   func makeUIView(context: Context) -> Probe {
     let view = Probe()
     view.isUserInteractionEnabled = false
@@ -297,10 +324,14 @@ struct MobileVideoList: View {
   @MainActor final class Coordinator: NSObject {
     var refresh: @MainActor () async -> Void
     private weak var scroll: UIScrollView?
+    private let indicatorInFeed: Bool
     private let control = UIRefreshControl()
     private var task: Task<Void, Never>?
-    init(refresh: @escaping @MainActor () async -> Void) {
+    private var armed = false
+    private var refreshedDuringDrag = false
+    init(indicatorInFeed: Bool, refresh: @escaping @MainActor () async -> Void) {
       self.refresh = refresh
+      self.indicatorInFeed = indicatorInFeed
       super.init()
       control.addTarget(self, action: #selector(pulled), for: .valueChanged)
     }
@@ -322,6 +353,8 @@ struct MobileVideoList: View {
     }
     func detach() {
       task?.cancel(); task = nil
+      armed = false
+      refreshedDuringDrag = false
       control.endRefreshing()
       scroll?.panGestureRecognizer.removeTarget(self, action: #selector(dragged(_:)))
       if scroll?.refreshControl === control { scroll?.refreshControl = nil }
@@ -330,17 +363,51 @@ struct MobileVideoList: View {
     // Hidden-navigation layouts can bounce without sending valueChanged on
     // current iPadOS. Observe the existing pan without replacing its delegate.
     @objc private func dragged(_ gesture: UIPanGestureRecognizer) {
-      guard gesture.state == .ended, let scroll,
-        -(scroll.contentOffset.y + scroll.adjustedContentInset.top) >= 90 else { return }
-      if !control.isRefreshing { control.beginRefreshing() }
-      pulled()
+      guard let scroll else { return }
+      let reachedThreshold = -(scroll.contentOffset.y + scroll.adjustedContentInset.top) >= 90
+      switch gesture.state {
+      case .began:
+        refreshedDuringDrag = false
+        armed = reachedThreshold
+      case .changed:
+        armed = reachedThreshold
+      case .ended:
+        // UIKit may already be springing back when it delivers the end event.
+        let shouldRefresh = armed || reachedThreshold
+        armed = false
+        guard shouldRefresh && !refreshedDuringDrag else {
+          if task == nil { control.endRefreshing() }
+          return
+        }
+        if !indicatorInFeed && !control.isRefreshing { control.beginRefreshing() }
+        pulled()
+      case .cancelled, .failed:
+        armed = false
+        if task == nil { control.endRefreshing() }
+      default:
+        armed = false
+      }
     }
     @objc private func pulled() {
       guard task == nil else { return }
+      // UIKit can signal more than once while the finger is down, and the pan
+      // fallback can also fire on release. One gesture gets one refresh even
+      // when its request finishes before the user lifts their finger.
+      if let state = scroll?.panGestureRecognizer.state,
+         state == .began || state == .changed || state == .ended {
+        guard !refreshedDuringDrag else { return }
+        refreshedDuringDrag = true
+      }
+      if indicatorInFeed {
+        control.tintColor = .clear
+        control.endRefreshing()
+      }
       task = Task { [weak self] in
         guard let self else { return }
         await refresh()
+        guard !Task.isCancelled else { return }
         control.endRefreshing()
+        if indicatorInFeed { control.tintColor = nil }
         task = nil
       }
     }
@@ -379,6 +446,8 @@ struct MobileRoot: View {
       let tablet = UIDevice.current.userInterfaceIdiom == .pad
       let size = windowSize == .zero ? geometry.size : windowSize
       let columns = AdaptiveNavigationLayout.usesColumns(width: size.width, height: size.height, isTablet: tablet)
+      let displaysPlayerColumn = columns && store.showPlayer && !store.conversationPresented
+        && store.playerNavigation.showsVideoPage
       Group {
         if !store.credentialsRestored {
           ProgressView("恢复登录中").frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -388,6 +457,10 @@ struct MobileRoot: View {
           phoneTabs.modifier(MobilePlayerAccessory(store: store))
         }
       }
+      .modifier(DuoToolbarOrientation(
+        page: displaysPlayerColumn ? .playback : .other,
+        immersive: displaysPlayerColumn && (store.playerNavigation.current?.isImmersive == true
+          || store.playerNavigation.current?.expandsInlineVideo == true)))
       .modifier(MobileRootPresentation(store: store, columns: columns))
       .environment(\.columnNavigation, columns)
       .onChange(of: columns) { _, value in
@@ -398,6 +471,7 @@ struct MobileRoot: View {
       }
     }
     .background(MobileWindowSizeReader { windowSize = $0 })
+    .background(SearchKeyboardControl().allowsHitTesting(false).accessibilityHidden(true))
     .tint(biliPink).preferredColorScheme(
       appearance == "system" ? nil : appearance == "dark" ? .dark : .light
     )
@@ -425,19 +499,20 @@ struct MobileRoot: View {
       ForEach(navigation.preferences.phoneTabs, id: \.self) { tab in
         Tab(tabTitle(tab), systemImage: tabSymbol(tab), value: tab) {
           NavigationStack {
-            switch tab {
-            case 0:
-              if navigation.preferences.visible.contains(where: \.isHome) { MobileHome(store: store) }
-              else { CatalogHub(store: store) }
-            case 1: MobileDynamics(store: store)
-            case 2: MobileInbox(store: store)
-            case 3:
-              MobileLibrary(store: store)
-                .navigationDestination(item: $initialLibraryPage) { MobileLibraryDestination(store: store, page: $0) }
-            default:
-              if navigation.preferences.allows(.profile) { MobileAccount(store: store) }
-              else { MobileSettings(store: store) }
-            }
+            Group {
+              switch tab {
+              case 0:
+                MobileHome(store: store)
+              case 1: MobileDynamics(store: store)
+              case 2: MobileInbox(store: store)
+              case 3:
+                MobileLibrary(store: store)
+                  .navigationDestination(item: $initialLibraryPage) { MobileLibraryDestination(store: store, page: $0) }
+              default:
+                if navigation.preferences.allows(.profile) { MobileAccount(store: store) }
+                else { MobileSettings(store: store) }
+              }
+            }.modifier(DuoToolbarOrientation())
           }
         }.badge(tab == 2 ? store.messageUnread.counts.total : 0)
       }
@@ -449,7 +524,7 @@ struct MobileRoot: View {
     }
     .onChange(of: selectedTab) { old, value in
       store.isRecommendedVisible = value == 0 && store.phoneHomeTab == 0
-      store.browseDestination = value == 0 ? (store.phoneHomeTab == 0 ? .recommend : store.phoneHomeTab == 1 ? .popular : .regions) : value == 1 ? .dynamic : value == 2 ? .messages : value == 3 ? .history : .profile
+      store.browseDestination = value == 0 ? (store.phoneHomeTab == 0 ? .recommend : store.phoneHomeTab == 1 ? .popular : store.homeCatalogKind?.page ?? .regions) : value == 1 ? .dynamic : value == 2 ? .messages : value == 3 ? .history : .profile
       if old != 0 && value == 0 { store.homeReturnRevision += 1 }
     }
     .onAppear {
@@ -471,7 +546,11 @@ private struct MobileRootPresentation: ViewModifier {
       .fullScreenCover(item: Binding(get: { store.liveRoom }, set: { value in
         if value == nil { store.liveRoom?.stop() }
         store.liveRoom = value
-      })) { model in CatalogLivePlayer(store: store, model: model) }
+      })) { model in
+        CatalogLivePlayer(store: store, model: model)
+          .modifier(DuoToolbarOrientation(page: .playback, immersive: model.fullscreen))
+          .persistentSystemOverlays(model.fullscreen ? .hidden : .automatic)
+      }
       .fullScreenCover(
         isPresented: Binding(
           get: {
@@ -504,114 +583,58 @@ private struct MobileRootPresentation: ViewModifier {
       }
   }
 }
-struct MobileHome: View {
-  @Bindable var store: Store
-  @State private var selectedCatalog: CatalogKind?
-  var destination: Int? = nil
-  @State private var tab: Int
-  init(store: Store, destination: Int? = nil) {
-    self.store = store
-    self.destination = destination
-    _tab = State(initialValue: store.phoneHomeTab)
-    _selectedCatalog = State(initialValue: CatalogKind.allCases.first { $0.page == store.browseDestination })
-  }
-  private var navigation = NavigationCustomization()
-  var body: some View {
-    let tab = destination ?? tab
-    let region = store.homeRegion
-    let title = tab == 0 ? "推荐" : tab == 1 ? "热门" : "分区"
-    let feed = store.homeFeeds.model(for: "\(tab):\(tab == 2 ? region : 0):\(store.account?.mid ?? 0)")
-    VStack(spacing: 0) {
-      if destination != nil {
-        HStack {
-          Text(title).font(.largeTitle.bold())
-            .accessibilityAddTraits(.isHeader).accessibilityIdentifier("tablet-page-heading")
-          Spacer()
-          Button {
-            Task { await feed.load(reset: true) { try await homeVideos(page: $0, tab: tab, region: region) } }
-          } label: {
-            Image(systemName: "arrow.clockwise").frame(width: 20, height: 30).contentShape(.rect)
-          }.buttonStyle(.appGlassButton).disabled(feed.loading)
-            .accessibilityLabel("刷新列表").accessibilityIdentifier("tablet-refresh-list")
-        }.padding(.horizontal, 20).padding(.vertical, 16)
-      }
-      if destination == nil {
-        VStack(spacing: 8) {
-          HStack(spacing: 8) {
-            NavigationLink {
-              MobileSearch(store: store)
-            } label: {
-              Label("搜索视频、用户或 BV 号", systemImage: "magnifyingglass")
-                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-                .padding(.horizontal, 14)
-                .background(.quaternary, in: .capsule)
-            }.buttonStyle(.plain).accessibilityLabel("搜索").accessibilityIdentifier("home-search")
-            if CatalogKind.allCases.contains(where: { navigation.preferences.allows($0.page) }) {
-              Menu {
-                ForEach(CatalogKind.allCases.filter { navigation.preferences.allows($0.page) }) { kind in
-                  Button(kind.rawValue, systemImage: kind.symbol) { selectedCatalog = kind }
-                }
-              } label: { Image(systemName: "play.tv").frame(width: 44, height: 44) }
-                .accessibilityLabel("直播、追番与影视")
-            }
-          }
-          Picker("浏览", selection: $tab) {
-            ForEach(navigation.preferences.visible.filter(\.isHome)) { page in
-              Text(page.title).tag(page == .recommend ? 0 : page == .popular ? 1 : 2)
-            }
-          }.pickerStyle(.segmented)
-          if store.isPlaybackOpen && !store.showPlayer {
-            Button { store.showPlayer = true } label: {
-              Label("返回正在播放", systemImage: "play.rectangle")
-                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-            }.buttonStyle(.plain).accessibilityIdentifier("home-resume-player")
-          }
-        }.frame(maxWidth: 740)
-          .padding(.horizontal).padding(.bottom, 10).frame(maxWidth: .infinity)
-      }
-      if tab == 2 {
-        Picker("分区", selection: $store.homeRegion) { ForEach(VideoRegion.all) { Text($0.title).tag($0.id) } }
-          .pickerStyle(.menu).padding(.horizontal)
-      }
-      ZStack {
-        MobileVideoList(
-          title: tab == 0 ? "推荐" : tab == 1 ? "热门" : "分区", store: store,
-          model: feed,
-          refreshOnReturn: tab == 0, showsNavigationTitle: false
-        ) { page in
-          try await homeVideos(page: page, tab: tab, region: region)
-        }.id("\(tab):\(region):\(store.account?.mid ?? 0)").interfaceTransition()
-      }.frame(maxWidth: .infinity, maxHeight: .infinity).clipped()
-        .interfaceAnimation(tab).interfaceAnimation(region)
-    }.navigationTitle(destination == nil ? "Bilibili NEXT" : title)
-    .navigationBarTitleDisplayMode(.inline)
-    .toolbar(destination == nil ? .automatic : .hidden, for: .navigationBar)
-    .onChange(of: store.account?.mid) { _, _ in store.homeFeeds = MobileHomeFeeds() }
-    .onChange(of: navigation.preferences) { normalizeTab() }
-    .onChange(of: self.tab) { old, value in
-      store.phoneHomeTab = value
-      store.browseDestination = value == 0 ? .recommend : value == 1 ? .popular : .regions
-      store.isRecommendedVisible = value == 0
-      if old != 0 && value == 0 { store.homeReturnRevision += 1 }
+/// Keep the native search drawer, clear action and submit handling. While
+/// editing, its leading magnifier becomes a keyboard-only dismissal button.
+private struct SearchKeyboardControl: UIViewRepresentable {
+  final class Observer: UIView {
+    private weak var field: UISearchTextField?
+    private var previousView: UIView?
+    private var previousMode: UITextField.ViewMode = .never
+    private let button = UIButton(type: .system)
+
+    override init(frame: CGRect) {
+      super.init(frame: frame)
+      button.setImage(UIImage(systemName: "keyboard.chevron.compact.down"), for: .normal)
+      button.frame.size = CGSize(width: 44, height: 44)
+      button.accessibilityLabel = "收起键盘"
+      button.accessibilityIdentifier = "search-dismiss-keyboard"
+      button.addAction(UIAction { [weak self] _ in self?.field?.resignFirstResponder() }, for: .touchUpInside)
+      NotificationCenter.default.addObserver(self, selector: #selector(began), name: UITextField.textDidBeginEditingNotification, object: nil)
+      NotificationCenter.default.addObserver(self, selector: #selector(ended), name: UITextField.textDidEndEditingNotification, object: nil)
     }
-    .onAppear { normalizeTab(); store.phoneHomeTab = destination ?? self.tab }
-    .navigationDestination(item: $selectedCatalog) { kind in
-      CatalogHub(store: store, initialKind: kind) { store.open($0) }
+
+    required init?(coder: NSCoder) { nil }
+
+    @objc private func began(_ note: Notification) {
+      guard let search = note.object as? UISearchTextField, let scene = window?.windowScene,
+            search.window?.windowScene === scene, search !== field else { return }
+      restore()
+      field = search
+      previousView = search.leftView
+      previousMode = search.leftViewMode
+      search.leftView = button
+      search.leftViewMode = .always
+    }
+
+    @objc private func ended(_ note: Notification) {
+      if let search = note.object as? UISearchTextField, search === field { restore() }
+    }
+
+    func restore() {
+      if let field, field.leftView === button {
+        field.leftView = previousView
+        field.leftViewMode = previousMode
+      }
+      field = nil
+      previousView = nil
     }
   }
-  private func normalizeTab() {
-    guard destination == nil else { return }
-    let page: StartPage = tab == 0 ? .recommend : tab == 1 ? .popular : .regions
-    if !navigation.preferences.allows(page), let first = navigation.preferences.visible.first(where: \.isHome) {
-      tab = first == .recommend ? 0 : first == .popular ? 1 : 2
-    }
-  }
-  private func homeVideos(page: Int, tab: Int, region: Int) async throws -> [Video] {
-    if tab == 0 { return try await store.api.recommendations(page: page) }
-    if tab == 1 { return try await store.api.popular(page: page) }
-    return try await store.api.regionVideos(region, page: page)
-  }
+
+  func makeUIView(context: Context) -> Observer { Observer() }
+  func updateUIView(_ view: Observer, context: Context) {}
+  static func dismantleUIView(_ view: Observer, coordinator: ()) { view.restore() }
 }
+
 private struct MobileSearchField: ViewModifier {
   @Binding var text: String
   var enabled: Bool
@@ -669,20 +692,7 @@ struct MobileSearch: View {
         }
       } else if options.users {
         List {
-          ForEach(users) { user in
-            NavigationLink {
-              MobileProfile(store: store, mid: user.id)
-            } label: {
-              HStack(spacing: 12) {
-                MobileAvatar(url: user.face).frame(width: 50, height: 50).clipShape(.circle)
-                VStack(alignment: .leading) {
-                  Text(user.name)
-                  Text(user.bio).font(.caption).foregroundStyle(.secondary).lineLimit(2)
-                  Text("\(user.fans) 位粉丝").font(.caption)
-                }
-              }
-            }
-          }
+          ForEach(users) { user in PersonResultRow(store: store, result: user) }
           if userBusy { ProgressView("正在搜索用户") }
           if users.isEmpty && !userBusy && userError == nil {
             ContentUnavailableView.search(text: query)
@@ -722,7 +732,7 @@ struct MobileSearch: View {
         }.accessibilityLabel("搜索筛选")
       }
       .sheet(isPresented: $filters) {
-        NavigationStack {
+        MobileSheetNavigationStack {
           Form {
             Picker("搜索类型", selection: $options.users) {
               Text("视频").tag(false)
@@ -748,7 +758,7 @@ struct MobileSearch: View {
               Text("最近一周").tag(7)
               Text("最近半年").tag(180)
             }
-          }.navigationTitle("搜索筛选").toolbar { Button("完成") { filters = false } }
+          }.navigationTitle("搜索筛选").toolbar { Button("完成", sheetSymbol: "checkmark") { filters = false } }
         }.presentationDetents([.medium, .large])
       }
   }

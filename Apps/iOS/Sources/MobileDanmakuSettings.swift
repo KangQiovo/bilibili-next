@@ -11,7 +11,7 @@ struct MobileDanmakuSettings: View {
   var body: some View {
     Group {
       if presentedAsSheet {
-        NavigationStack { settings.toolbar { Button("完成") { dismiss() } } }
+        MobileSheetNavigationStack { settings.toolbar { Button("完成", sheetSymbol: "checkmark") { dismiss() } } }
       } else {
         settings
       }

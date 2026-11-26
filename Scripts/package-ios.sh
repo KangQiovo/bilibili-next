@@ -3,13 +3,19 @@ set -euo pipefail
 project_dir="${0:A:h:h}"
 cd "$project_dir"
 output_dir="${OUTPUT_DIR:-$project_dir/..}"
-mkdir -p "$output_dir" "$project_dir/.build"
+build_root="${BUILD_ROOT:-$project_dir/.build}"
+mkdir -p "$output_dir" "$build_root"
+build_root="${build_root:A}"
+build_options=()
+if [[ -n "${XCODE_BUILD_JOBS:-}" ]]; then
+  build_options+=(-jobs "$XCODE_BUILD_JOBS")
+fi
 output_dir="${output_dir:A}"
-work_dir="$(mktemp -d "$project_dir/.build/ios-package.XXXXXX")"
+work_dir="$(mktemp -d "$build_root/ios-package.XXXXXX")"
 # Keep the archive and build log for local verification. They are ignored by Git.
-xcodebuild -project Apps/iOS/BilibiliNEXT.xcodeproj -scheme BilibiliNEXT \
+xcodebuild "${build_options[@]}" -project Apps/iOS/BilibiliNEXT.xcodeproj -scheme BilibiliNEXT \
   -configuration Release -destination 'generic/platform=iOS' \
-  -derivedDataPath "$project_dir/.build/ios-release" \
+  -derivedDataPath "$build_root/ios-release" \
   -archivePath "$work_dir/BilibiliNEXT.xcarchive" \
   CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY='' \
   DEVELOPMENT_TEAM='' archive > "$work_dir/archive.log" 2>&1 || {

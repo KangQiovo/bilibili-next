@@ -52,13 +52,21 @@ struct WebTarget: Identifiable {
   let extras = VideoExtras()
   var comments = Comments()
   let playerNavigation = MobilePlayerNavigation()
+  let creatorFollows = MobileCreatorFollows()
   let actions = VideoActionsModel()
   let inbox = InboxModel()
   let messageUnread = MessageUnreadModel()
   let accountHistory = AccountHistory()
   let historySync = WatchHistorySync()
   let danmaku = MobileDanmaku()
-  var account: Account?
+  var account: Account? {
+    didSet {
+      if oldValue?.mid != account?.mid {
+        homeFeeds = MobileHomeFeeds()
+        creatorFollows.reset()
+      }
+    }
+  }
   var credentialsRestored = false
   var restoring = true
   var accountRestoreMessage: String?
@@ -74,11 +82,19 @@ struct WebTarget: Identifiable {
   var visibleDanmaku = 0
   var playerControlsRevision = 0
   var orientationDiagnostics: [String: String] = [:]
+  let catalogHistory = HomeCatalogHistory()
+  var homeCatalogKind = CatalogKind.allCases.first { $0.page == BrowsePreferences().homeStart }
   var homeFeeds = MobileHomeFeeds()
   var homeReturnRevision = 0
-  var browseDestination = BrowsePreferences().resolvedStart
+  var browseDestination = BrowsePreferences().homeStart
   var homeRegion = 1005
-  var phoneHomeTab = BrowsePreferences().resolvedStart == .popular ? 1 : BrowsePreferences().resolvedStart == .regions ? 2 : 0
+  var phoneHomeTab: Int = {
+    switch BrowsePreferences().resolvedStart {
+    case .popular: return 1
+    case .regions, .live, .bangumi, .cinema: return 2
+    default: return 0
+    }
+  }()
   var isRecommendedVisible = BrowsePreferences().resolvedStart == .recommend
   var showPlayer = false {
     didSet { if oldValue && !showPlayer { homeReturnRevision += 1 } }
@@ -109,6 +125,7 @@ struct WebTarget: Identifiable {
   var lastAudioEvent = "none"
   init() {
     UIDevice.current.beginGeneratingDeviceOrientationNotifications()
+    DuoBarPage.migrateLegacyPlacement(in: .standard)
     #if DEBUG
       downloads = MobileUIFixture.downloadsEnabled ? MobileUIFixture.makeDownloads() : Downloads()
       api =
@@ -189,7 +206,7 @@ struct WebTarget: Identifiable {
     started = true
     #if DEBUG
       if MobileUIFixture.enabled {
-        account = Account(name: "本地测试", mid: 1, face: "")
+        account = MobileUIFixture.viewerID.map { Account(name: "本地测试", mid: $0, face: "") }
         credentialsRestored = true
         restoring = false
         if ProcessInfo.processInfo.arguments.contains("--qa-navigation") { open("BV1xx411c7mD") }
@@ -233,14 +250,9 @@ struct WebTarget: Identifiable {
         let file = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
           .appendingPathComponent("QA").appendingPathComponent(args[i + 1])
         if FileManager.default.fileExists(atPath: file.path) {
-          activateAudio()
-          isPlaybackOpen = true
-          showPlayer = true
-          playback.openLocal(
-            file,
-            video: Video(
-              bvid: "QA-local", title: "本地手势测试",
-              cover: "", author: "", duration: 90, views: 0))
+          let title = args.firstIndex(of: "--qa-fixture-title").flatMap { args.dropFirst($0 + 1).first } ?? "本地手势测试"
+          let video = Video(bvid: "QA-local", title: title, cover: "", author: "", duration: 90, views: 0)
+          openSaved(SavedDownload(id: UUID(), video: video, cid: 0, quality: "", path: file.path, date: .now))
           if args.contains("--qa-special"),
             let data = try? Data(
               contentsOf: file.deletingLastPathComponent().appendingPathComponent("special.json")),
@@ -682,6 +694,16 @@ struct WebTarget: Identifiable {
     state["metadataCommentCount"] = playback.detail?.counts.replies ?? -1
     let folder = AppPaths.support.appendingPathComponent("QA")
     try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    #if DEBUG
+      if ProcessInfo.processInfo.arguments.contains("--qa-now-playing-artwork") {
+        let registered = MPNowPlayingInfoCenter.default().nowPlayingInfo?[MPMediaItemPropertyArtwork] as? MPMediaItemArtwork
+        let image = registered?.image(at: CGSize(width: 96, height: 96))
+        state["systemArtwork"] = ["sourceWidth": registered?.bounds.width ?? 0,
+          "sourceHeight": registered?.bounds.height ?? 0, "width": image?.cgImage?.width ?? 0,
+          "height": image?.cgImage?.height ?? 0, "cover": playback.detail?.video.cover ?? ""]
+        if let bytes = image?.pngData() { try? bytes.write(to: folder.appendingPathComponent("system-artwork.png"), options: .atomic) }
+      }
+    #endif
     if let data = try? JSONSerialization.data(
       withJSONObject: state, options: [.prettyPrinted, .sortedKeys])
     {
@@ -732,6 +754,7 @@ enum AppPaths {
 }
 
 @main struct BilibiliMobileApp: App {
+  @UIApplicationDelegateAdaptor(MobileApplicationDelegate.self) private var applicationDelegate
   @State private var store = Store()
   @Environment(\.scenePhase) private var phase
   var body: some Scene {

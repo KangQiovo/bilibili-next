@@ -17,6 +17,8 @@ struct Reply: Identifiable {
   let pictures: [String]
   let textContent: CommentTextContent
   let videoLinks: [CommentVideoLink]
+  let links: [ReplyLink]
+  let mentions: [CreatorIdentity]
   static func deduplicated(_ replies: [Reply], excluding: Set<Int> = []) -> [Reply] {
     var ids = excluding
     return replies.filter { ids.insert($0.id).inserted }
@@ -26,10 +28,12 @@ struct Reply: Identifiable {
     let member = j["member"] as? [String: Any] ?? [:]
     let content = j["content"] as? [String: Any] ?? [:]
     let control = j["reply_control"] as? [String: Any] ?? [:]
+    let message = content["message"] as? String ?? ""
+    let emotes = CommentEmote.parse(content["emote"])
     return Reply(
-      id: id, mid: Int(member["mid"] as? String ?? "") ?? member["mid"] as? Int ?? 0,
+      id: id, mid: CreatorIdentity.number(member["mid"]) ?? 0,
       name: member["uname"] as? String ?? "用户", face: member["avatar"] as? String ?? "",
-      message: content["message"] as? String ?? "",
+      message: message,
       date: Date(timeIntervalSince1970: j["ctime"] as? Double ?? 0),
       location: control["location"] as? String ?? "", likes: j["like"] as? Int ?? 0,
       count: j["rcount"] as? Int ?? 0, root: j["root"] as? Int ?? 0,
@@ -38,10 +42,10 @@ struct Reply: Identifiable {
       pictures: (content["pictures"] as? [[String: Any]] ?? []).compactMap {
         $0["img_src"] as? String
       },
-      textContent: CommentTextContent(message: content["message"] as? String ?? "",
-        emotes: CommentEmote.parse(content["emote"])),
-      videoLinks: CommentVideoLink.parse(message: content["message"] as? String ?? "",
-        jumps: content["jump_url"]))
+      textContent: CommentTextContent(message: message, emotes: emotes),
+      videoLinks: CommentVideoLink.parse(message: message, jumps: content["jump_url"]),
+      links: ReplyLinks.read(message, emotes: Set(emotes.keys), jumps: content["jump_url"]),
+      mentions: CreatorIdentity.mentions(in: message, metadata: content["at_name_to_mid"]))
   }
 }
 struct Profile {

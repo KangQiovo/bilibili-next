@@ -182,6 +182,22 @@ private final class PendingProtocol: URLProtocol, @unchecked Sendable {
     #expect(history.items.isEmpty)
     #expect(!history.loading)
   }
+  @Test @MainActor func signedSearchTransmitsTheLiteralTag() async throws {
+    let client = api()
+    let term = "中文 C++ & 50% / #1 (BV1yy411c7mD)!"
+    let search = Task { try await client.search(term, page: 1) }
+    let nav = try await nextRequest()
+    nav.finish(#"{"code":0,"data":{"isLogin":false,"wbi_img":{"img_url":"https://example.invalid/0123456789abcdef0123456789abcdef.png","sub_url":"https://example.invalid/abcdef0123456789abcdef0123456789.png"}}}"#)
+    let request = try await nextRequest()
+    request.finish()
+    _ = try await search.value
+    let url = try #require(request.request.url)
+    let components = try #require(URLComponents(url: url, resolvingAgainstBaseURL: false))
+    #expect(url.path == "/x/web-interface/wbi/search/type")
+    #expect(components.queryItems?.first { $0.name == "keyword" }?.value == term)
+    #expect(components.percentEncodedQuery?.contains("%2B%2B") == true)
+    #expect(components.queryItems?.first { $0.name == "w_rid" }?.value?.count == 32)
+  }
   @MainActor private func api() -> API {
     let config = URLSessionConfiguration.ephemeral
     config.protocolClasses = [PendingProtocol.self]

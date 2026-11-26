@@ -16,6 +16,7 @@ struct MobileInbox: View {
   @State private var query = ""
   @State private var unreadOnly = false
   @State private var destination: Int?
+  @State private var profileMID: Int?
   @State private var selectedConversation: Conversation?
   @State private var searching = false
   @Environment(\.dynamicTypeSize) private var textSize
@@ -33,6 +34,7 @@ struct MobileInbox: View {
           HStack {
             Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
             TextField("搜索名称或消息", text: $query).autocorrectionDisabled()
+              .keyboardDismissButton("inbox-search")
             Button("取消") {
               query = ""
               searching = false
@@ -86,6 +88,12 @@ struct MobileInbox: View {
               } label: {
                 MobileConversationRow(conversation: conversation)
               }.buttonStyle(.plain).accessibilityIdentifier("conversation-\(conversation.id)")
+                .contextMenu {
+                  if conversation.kind == 1 && !conversation.system && conversation.mid > 0 {
+                    Button("查看主页") { profileMID = conversation.mid }
+                    Button("复制 UID") { UIPasteboard.general.string = String(conversation.mid) }
+                  }
+                }
                 .padding(.horizontal, 16)
               Divider().padding(.leading, 80).padding(.trailing, 16)
             }
@@ -123,6 +131,7 @@ struct MobileInbox: View {
         conversation in
         MobileConversationSheet(store: store, conversation: conversation)
       }
+      .navigationDestination(item: $profileMID) { mid in MobileProfile(store: store, mid: mid) }
       .navigationDestination(item: $destination) { kind in
         if kind == 4 {
           MobileSystemInbox(store: store)
@@ -209,9 +218,15 @@ private struct MobileConversationRow: View {
     }.padding(.vertical, 13).frame(minHeight: 76).contentShape(Rectangle())
       .accessibilityElement(children: .combine)
   }
+  @AppStorage("displayCreatorUID") private var showUID = true
   private var name: some View {
-    Text(conversation.name).font(.body.weight(.medium)).foregroundStyle(.primary)
-      .lineLimit(textSize.isAccessibilitySize ? 2 : 1)
+    VStack(alignment: .leading, spacing: 2) {
+      Text(conversation.name).font(.body.weight(.medium)).foregroundStyle(.primary)
+        .lineLimit(textSize.isAccessibilitySize ? 2 : 1)
+      if showUID && conversation.kind == 1 && !conversation.system && conversation.mid > 0 {
+        Text("UID: " + String(conversation.mid)).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+      }
+    }
   }
   @ViewBuilder private var timestamp: some View {
     if let date = conversation.date {

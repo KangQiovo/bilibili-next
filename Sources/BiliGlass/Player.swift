@@ -59,7 +59,7 @@ struct PlaybackResume {
   var temporarySpeed: Float = 3
   var showsDetails = false
   var isFullscreen = false
-  var boostLabel: String { "\(Double(temporarySpeed).formatted())× 临时倍速" + (isOffline ? "" : " · 在线播放") }
+  var boostLabel: String { "\(Double(temporarySpeed).formatted())× 临时倍速" + (isOffline ? "" : " | 在线播放") }
   var isOffline = false
   var persistQualityPreference = true
   @ObservationIgnored private let qualityDefaults: UserDefaults
@@ -399,7 +399,7 @@ struct PlaybackResume {
         startupMilliseconds["prepared"] = elapsed()
         let codec =
           video.codecs.hasPrefix("avc1") ? "H.264" : video.codecs.hasPrefix("av01") ? "AV1" : "HEVC"
-        sourceFormat = (video.id == 126 ? "杜比视界 · " : video.id == 125 ? "HDR · " : "") + codec
+        sourceFormat = (video.id == 126 ? "杜比视界 | " : video.id == 125 ? "HDR | " : "") + codec
         #if os(macOS)
         routeDiagnostics["videoRange"] = video.videoAttributes?.dynamicRange.rawValue ?? "unknown"
         if video.videoAttributes?.dynamicRange == .sdr { sourceFormat = codec }
@@ -637,7 +637,7 @@ struct PlaybackResume {
             CMFormatDescriptionGetExtension(
               format, extensionKey: kCMFormatDescriptionExtension_TransferFunction) as? String ?? ""
           guard token == generation else { return }
-          decodedFormat = codec + (transfer.isEmpty ? "" : " · " + transfer)
+          decodedFormat = codec + (transfer.isEmpty ? "" : " | " + transfer)
           return
         }
       }

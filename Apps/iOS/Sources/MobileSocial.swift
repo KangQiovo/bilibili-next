@@ -7,15 +7,58 @@ struct MobileDynamics: View {
   @State private var offset = ""
   @State private var hasMore = true
   @State private var busy = false
+  @State private var pulling = false
   @State private var error: String?
   @State private var composing = false
   @State private var draft = DynamicDraft()
   @State private var generation = UUID()
   @State private var videoOnly = false
   @State private var loadedFeedID = ""
+  @AppStorage("feedCardWidth") private var feedWidth = 0.0
+  @Environment(\.dynamicTypeSize) private var typeSize
+  @GestureState private var magnification: Double?
+  @State private var pinchTaps = FeedPinchTapGuard()
+  @State private var viewportWidth: CGFloat = 0
+  private var preferredWidth: Double { AdaptiveFeedLayout.target(feedWidth) }
+  private var targetWidth: Double { AdaptiveFeedLayout.pinchWidth(start: preferredWidth, magnification: magnification ?? 1) }
+  private var compact: Bool { targetWidth < 185 && !typeSize.isAccessibilitySize }
+  private var gap: CGFloat { compact ? 6 : 9 }
+  private var inset: CGFloat { compact ? 8 : 12 }
+  private var columnCount: Int {
+    let width = max(0, min(viewportWidth, 1400) - 2 * inset)
+    return AdaptiveFeedLayout.columns(width: width, target: max(218, targetWidth * 1.28),
+                                      accessibility: typeSize.isAccessibilitySize)
+  }
+
+  // Separate lazy stacks have no row height to equalize. Assign the next
+  // entry to the lightest column; appending a page preserves previous slots.
+  private func columns(count: Int) -> [[DynamicEntry]] {
+    guard count > 1 else { return [items] }
+    let width = max(1, (min(viewportWidth, 1400) - 2 * inset - CGFloat(count - 1) * gap) / CGFloat(count))
+    let charactersPerLine = max(1, Int((width - 20) / 16))
+    let picturesPerRow = max(1, Int((width - 16) / (compact ? 70 : 82)))
+    func textHeight(_ text: String) -> Int {
+      guard !text.isEmpty else { return 0 }
+      let lines = text.split(separator: "\n", omittingEmptySubsequences: false).reduce(0) {
+        $0 + max(1, ($1.count + charactersPerLine - 1) / charactersPerLine)
+      }
+      return min(lines, compact ? 4 : 6) * 20
+    }
+    var lanes = Array(repeating: [DynamicEntry](), count: count)
+    var heights = Array(repeating: 0, count: count)
+    for entry in items {
+      let lane = heights.indices.min { heights[$0] < heights[$1] } ?? 0
+      lanes[lane].append(entry)
+      let rows = (entry.pictures.count + picturesPerRow - 1) / picturesPerRow
+      let quote = entry.quotation.map { 56 + textHeight($0.prose.copyText) } ?? 0
+      heights[lane] += 108 + textHeight(entry.text) + quote + rows * (compact ? 74 : 86)
+      if entry.video != nil || entry.attachment != nil { heights[lane] += 76 }
+    }
+    return lanes
+  }
   var body: some View {
     ScrollView {
-      LazyVStack(alignment: .leading, spacing: 20) {
+      LazyVStack(alignment: .leading, spacing: gap) {
         Picker("动态类型", selection: $videoOnly) {
           Text("全部").tag(false)
           Text("视频").tag(true)
@@ -30,30 +73,74 @@ struct MobileDynamics: View {
         if store.account != nil && items.isEmpty && !busy && error == nil {
           ContentUnavailableView(
             "暂无动态", systemImage: "person.2",
-            description: Text("关注 UP 主后，新动态会显示在这里。下拉可以刷新。"))
+            description: Text("关注 UP 主后，新动态会显示在这里。"))
         }
-        ForEach(items) { entry in
-          MobileDynamicCard(store: store, entry: entry).padding(16).background(
-            .regularMaterial, in: .rect(cornerRadius: AppMetrics.panelRadius))
+        let lanes = columns(count: columnCount)
+        HStack(alignment: .top, spacing: gap) {
+          ForEach(lanes.indices, id: \.self) { lane in
+            LazyVStack(spacing: gap) {
+              ForEach(lanes[lane]) { entry in
+                MobileDynamicCard(store: store, entry: entry, compact: compact, openVideo: { video in
+                  if pinchTaps.allowsTap(isPinching: magnification != nil) { store.open(video.bvid) }
+                }) { liked in
+                  guard let index = items.firstIndex(where: { $0.id == entry.id }), items[index].liked != liked else { return }
+                  items[index].liked = liked
+                  items[index].likeCount = max(0, items[index].likeCount + (liked ? 1 : -1))
+                }
+                  .padding(.horizontal, compact ? 8 : 10).padding(.vertical, compact ? 5 : 7)
+                  .frame(maxWidth: .infinity, alignment: .leading)
+                  .background(.regularMaterial, in: .rect(cornerRadius: AppMetrics.itemRadius))
+                  .accessibilityElement(children: .contain)
+                  .accessibilityIdentifier("dynamic-card-\(entry.id)")
+              }
+            }.frame(maxWidth: .infinity, alignment: .topLeading)
+          }
         }
-        if busy { ProgressView() }
+        .simultaneousGesture(MagnifyGesture().updating($magnification) { value, scale, _ in
+          scale = value.magnification
+          pinchTaps.notePinch()
+        }.onEnded { value in
+          pinchTaps.notePinch()
+          feedWidth = AdaptiveFeedLayout.pinchWidth(start: preferredWidth, magnification: value.magnification)
+        })
+        if busy && !pulling { ProgressView() }
         if let error {
           MobileError(text: error) { Task { await load(reset: items.isEmpty || !hasMore) } }
         }
         if !items.isEmpty && hasMore && !busy {
           Button("加载更多动态") { Task { await load() } }.buttonStyle(.appGlassButton)
         }
-      }.padding(16).frame(maxWidth: 760).frame(maxWidth: .infinity)
-    }.navigationTitle("动态").toolbar {
+      }.padding(inset).frame(maxWidth: 1400).frame(maxWidth: .infinity)
+        .background {
+          if store.account != nil {
+            MobileFeedPull(pulling: $pulling) { await load(reset: true) }
+          }
+        }
+    }
+    .modifier(MobileRefreshIndicator(pulling: pulling))
+    .scrollBounceBehavior(.always, axes: .vertical)
+    .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { viewportWidth = $0 }
+    .accessibilityIdentifier("dynamic-feed")
+    .navigationTitle("动态").toolbar {
+      Button {
+        Task { await load(reset: true) }
+      } label: {
+        Image(systemName: "arrow.clockwise")
+      }
+      .disabled(busy || store.account == nil)
+      .accessibilityLabel("刷新动态").accessibilityIdentifier("dynamic-refresh")
+      Menu {
+        Button("紧凑") { feedWidth = 145 }
+        Button("宽松") { feedWidth = 300 }
+        Button("自动") { feedWidth = 0 }
+      } label: { Label("动态密度", systemImage: "square.grid.2x2") }
       Button {
         if store.account == nil { store.login() } else { composing = true }
       } label: {
         Image(systemName: "square.and.pencil")
       }.accessibilityLabel("发布动态")
     }
-    .task(id: "\(store.account?.mid ?? 0):\(videoOnly)") { await load(reset: true) }.refreshable {
-      await load(reset: true)
-    }
+    .task(id: "\(store.account?.mid ?? 0):\(videoOnly)") { await load(reset: true) }
     .sheet(isPresented: $composing) {
       MobileDynamicComposer(store: store, draft: draft) { Task { await load(reset: true) } }
     }
@@ -117,64 +204,69 @@ struct MobileDynamics: View {
 struct MobileDynamicCard: View {
   @Bindable var store: Store
   let entry: DynamicEntry
+  let compact: Bool
+  let openVideo: (Video) -> Void
+  var updateLike: (Bool) -> Void
+  @Environment(\.dynamicTypeSize) private var typeSize
+  private var mediaWidth: CGFloat { compact ? 84 : 102 }
   @State private var gallery: GalleryTarget?
   @State private var comments = false
   @State private var model = Comments()
   @State private var repost = false
   @State private var draft = DynamicDraft()
-  @State private var liked = false
-  @State private var count = 0
-  @State private var initialized = false
   @State private var busy = false
   @State private var error: String?
   var body: some View {
-    VStack(alignment: .leading, spacing: 14) {
-      NavigationLink {
-        MobileProfile(store: store, mid: entry.mid)
-      } label: {
-        HStack {
-          MobileAvatar(url: entry.face).frame(width: 36, height: 36).clipShape(.circle)
-          VStack(alignment: .leading) {
-            Text(entry.author).font(.subheadline.bold())
-            Text(entry.date).font(.caption).foregroundStyle(.secondary)
-          }
+    VStack(alignment: .leading, spacing: compact ? 4 : 6) {
+      ViewThatFits(in: .horizontal) {
+        HStack(spacing: 8) { author; Spacer(minLength: 0); date.fixedSize() }
+        VStack(alignment: .leading, spacing: 2) { author; date }
+      }
+      if !entry.prose.isEmpty {
+        DynamicParagraph(store: store, prose: entry.prose, compact: compact)
+        if entry.prose.runs.contains(where: { if case .unknown = $0.kind { return true }; return false }) {
+          Link("在哔哩哔哩查看", destination: URL(string: "https://t.bilibili.com")!.appendingPathComponent(entry.id))
+            .font(.caption)
         }
-      }.buttonStyle(.plain)
-      if !entry.text.isEmpty { Text(entry.text).textSelection(.enabled) }
-      if !entry.original.isEmpty {
-        Text(entry.original).font(.callout).foregroundStyle(.secondary).padding(12).background(
-          .quaternary, in: .rect(cornerRadius: 12))
+      }
+      if let quote = entry.quotation {
+        VStack(alignment: .leading, spacing: 3) {
+          if !quote.name.isEmpty || quote.mid > 0 {
+            CreatorBadge(store: store, mid: quote.mid, name: quote.name, avatar: quote.avatar, size: 44)
+          }
+          if !quote.prose.isEmpty {
+            DynamicParagraph(store: store, prose: quote.prose, compact: compact).font(.callout)
+          }
+          if let message = quote.unavailable { Text(message).font(.callout).foregroundStyle(.secondary) }
+          if let url = quote.url, quote.unavailable == nil { Link("查看原动态", destination: url).font(.caption) }
+        }.padding(compact ? 6 : 8).frame(maxWidth: .infinity, alignment: .leading)
+          .background(.quaternary, in: .rect(cornerRadius: 12))
       }
       if !entry.pictures.isEmpty {
-        LazyVGrid(columns: [GridItem(.adaptive(minimum: 90))], spacing: 6) {
-          ForEach(entry.pictures, id: \.self) { url in
-            Button {
-              gallery = GalleryTarget(url: url)
-            } label: {
-              Thumbnail(url: url).aspectRatio(1, contentMode: .fit).clipShape(
-                .rect(cornerRadius: 9))
-            }
+        LazyVGrid(columns: [GridItem(.adaptive(minimum: compact ? 64 : 76, maximum: compact ? 78 : 94),
+                                    spacing: 4)], alignment: .leading, spacing: 4) {
+          ForEach(Array(entry.pictures.enumerated()), id: \.offset) { index, url in
+            Button { gallery = GalleryTarget(url: url) } label: {
+              Thumbnail(url: url, placeholder: "photo").aspectRatio(1, contentMode: .fit)
+                .clipShape(.rect(cornerRadius: 6))
+            }.buttonStyle(.plain).accessibilityLabel("查看动态图片 \(index + 1)")
           }
         }
       }
       if let attachment = entry.attachment {
-        VStack(alignment: .leading, spacing: 10) {
-          if !attachment.cover.isEmpty {
-            Thumbnail(url: attachment.cover).aspectRatio(16 / 9, contentMode: .fit).clipShape(
-              .rect(cornerRadius: 12))
-          }
-          Label(
-            attachment.title,
-            systemImage: attachment.kind == "直播" ? "dot.radiowaves.left.and.right" : "doc.text"
-          ).font(.subheadline.weight(.medium))
-          if !attachment.description.isEmpty {
-            Text(attachment.description).font(.caption).foregroundStyle(.secondary)
-          }
-          if let url = attachment.url { Link("查看" + attachment.kind, destination: url) }
-        }.padding(12).frame(maxWidth: .infinity, alignment: .leading).background(
-          .quaternary, in: .rect(cornerRadius: AppMetrics.itemRadius))
+        mediaLayout {
+          if !attachment.cover.isEmpty { cover(attachment.cover) }
+          VStack(alignment: .leading, spacing: 3) {
+            Label(attachment.title, systemImage: attachment.kind == "直播" ? "dot.radiowaves.left.and.right" : "doc.text")
+              .font(.subheadline.weight(.medium))
+            if !attachment.description.isEmpty {
+              Text(attachment.description).font(.caption).foregroundStyle(.secondary)
+            }
+            if let url = attachment.url { Link(destination: url) { Text("查看" + attachment.kind).frame(minHeight: 44) } }
+          }.frame(maxWidth: .infinity, alignment: .leading)
+        }.padding(6).background(.quaternary, in: .rect(cornerRadius: AppMetrics.itemRadius))
       }
-      if entry.text.isEmpty && entry.original.isEmpty && entry.pictures.isEmpty
+      if entry.prose.isEmpty && entry.quotation == nil && entry.pictures.isEmpty
         && entry.video == nil && entry.attachment == nil
       {
         VStack(alignment: .leading, spacing: 10) {
@@ -188,62 +280,144 @@ struct MobileDynamicCard: View {
       }
       if let video = entry.video {
         Button {
-          store.open(video.bvid)
+          openVideo(video)
         } label: {
-          MobileVideoCard(video: video)
-        }.buttonStyle(.plain)
+          mediaLayout {
+            cover(video.cover)
+            VStack(alignment: .leading, spacing: 3) {
+              Text(video.title).font(.subheadline.weight(.medium)).lineLimit(typeSize.isAccessibilitySize ? nil : 3)
+              if !video.author.isEmpty { Text(video.author).font(.caption).foregroundStyle(.secondary) }
+              Text("\(compactCount(video.views)) 次播放 | \(clock(Double(video.duration)))")
+                .font(.caption2).foregroundStyle(.secondary)
+            }.frame(maxWidth: .infinity, alignment: .leading)
+          }.contentShape(Rectangle())
+        }.buttonStyle(.plain).accessibilityIdentifier("dynamic-video-\(entry.id)")
       }
-      HStack(spacing: 18) {
+      HStack(spacing: compact ? 8 : 12) {
         Button {
           Task { await like() }
         } label: {
-          Label("\(count)", systemImage: liked ? "hand.thumbsup.fill" : "hand.thumbsup")
-        }.disabled(busy || store.account == nil)
+          Label("\(entry.likeCount)", systemImage: entry.liked ? "hand.thumbsup.fill" : "hand.thumbsup")
+            .frame(minWidth: 44, minHeight: 44)
+        }.accessibilityLabel(entry.liked ? "取消点赞，\(entry.likeCount) 个赞" : "点赞，\(entry.likeCount) 个赞").disabled(busy || store.account == nil)
         Button {
           repost = true
         } label: {
-          Label("\(entry.repostCount)", systemImage: "arrowshape.turn.up.right")
-        }.disabled(store.account == nil)
+          Label("\(entry.repostCount)", systemImage: "arrowshape.turn.up.right").frame(minWidth: 44, minHeight: 44)
+        }.accessibilityLabel("转发，\(entry.repostCount) 次").disabled(store.account == nil)
         if entry.commentID > 0 {
           Button {
             comments = true
           } label: {
-            Label("\(entry.commentCount)", systemImage: "bubble")
-          }
+            Label("\(entry.commentCount)", systemImage: "bubble").frame(minWidth: 44, minHeight: 44)
+          }.accessibilityLabel("查看动态评论，\(entry.commentCount) 条")
+            .accessibilityIdentifier("dynamic-comments-\(entry.id)")
         }
       }.font(.caption).buttonStyle(.borderless).controlSize(.regular)
       if let error { Text(error).font(.caption).foregroundStyle(.red) }
-    }.frame(maxWidth: .infinity, alignment: .leading).onAppear {
-      guard !initialized else { return }
-      initialized = true
-      liked = entry.liked
-      count = entry.likeCount
-    }
+    }.frame(maxWidth: .infinity, alignment: .leading)
     .sheet(item: $gallery) { MobileGallery(target: $0) }
     .sheet(isPresented: $comments) {
-      NavigationStack {
+      MobileSheetNavigationStack {
         ScrollView {
           MobileComments(store: store, aid: entry.commentID, model: model, type: entry.commentType)
-            .padding()
-        }.navigationTitle("动态评论").toolbar { Button("完成") { comments = false } }
+            .padding().commentScrollContent()
+        }.modifier(CommentBackToTop())
+          .navigationTitle("动态评论").toolbar { Button("完成", sheetSymbol: "checkmark") { comments = false } }
       }
     }
     .sheet(isPresented: $repost) {
       MobileDynamicComposer(store: store, draft: draft, repost: entry) {}
     }
   }
+  private var author: some View {
+    CreatorBadge(store: store, mid: entry.mid, name: entry.author, avatar: entry.face, size: 44)
+  }
+  @ViewBuilder private var date: some View {
+    if !entry.date.isEmpty { Text(entry.date).font(.caption).foregroundStyle(.secondary) }
+  }
+  private var mediaLayout: AnyLayout {
+    typeSize.isAccessibilitySize ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4))
+      : AnyLayout(HStackLayout(alignment: .top, spacing: 8))
+  }
+  private func cover(_ url: String) -> some View {
+    Thumbnail(url: url).aspectRatio(16 / 9, contentMode: .fit)
+      .frame(width: mediaWidth).clipShape(.rect(cornerRadius: 7))
+  }
   private func like() async {
     guard !busy else { return }
     busy = true
     defer { busy = false }
     do {
+      let newValue = !entry.liked
       _ = try await store.api.dynamicPost(
-        "/x/dynamic/feed/dyn/thumb", ["dyn_id_str": entry.id, "up": liked ? 2 : 1])
-      liked.toggle()
-      count = max(0, count + (liked ? 1 : -1))
+        "/x/dynamic/feed/dyn/thumb", ["dyn_id_str": entry.id, "up": newValue ? 1 : 2])
+      updateLike(newValue)
     } catch { self.error = error.localizedDescription }
   }
 }
+private struct DynamicParagraph: View {
+  let store: Store
+  let prose: DynamicProse
+  let compact: Bool
+  @State private var expanded = false
+  @State private var selected: Mention?
+  @AppStorage("displayCreatorUID") private var showUID = true
+  private struct Mention: Identifiable { let id: Int }
+
+  var body: some View {
+    let text = prose.copyText
+    let canFold = text.count > (compact ? 100 : 220) || text.filter { $0 == "\n" }.count > (compact ? 3 : 6)
+    VStack(alignment: .leading, spacing: 4) {
+      ProseText(prose: prose, lineLimit: canFold && !expanded ? (compact ? 4 : 7) : nil)
+        .environment(\.openURL, OpenURLAction { url in
+          if url.scheme == "https", url.host?.lowercased() == "space.bilibili.com",
+            let mid = Int(url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))), mid > 0 {
+            selected = Mention(id: mid)
+            return .handled
+          }
+          return .systemAction
+        })
+        .contextMenu {
+          Button("复制原文") { UIPasteboard.general.string = text }
+          ForEach(mentions, id: \.self) { mid in
+            Button("复制 UID \(mid)") { UIPasteboard.general.string = String(mid) }
+          }
+        }
+      if showUID && !mentions.isEmpty {
+        ScrollView(.horizontal) {
+          HStack {
+            ForEach(mentions, id: \.self) { id in
+              Button { selected = Mention(id: id) } label: { UIDLabel(mid: id).frame(minHeight: 44) }
+                .buttonStyle(.plain)
+            }
+          }
+        }
+        .scrollIndicators(.hidden)
+      }
+      if canFold {
+        Button { expanded.toggle() } label: {
+          Text(expanded ? "收起" : "展开全文").font(.caption).frame(minWidth: 44, minHeight: 44)
+        }.buttonStyle(.borderless)
+      }
+    }
+    .sheet(item: $selected) { mention in
+      MobileSheetNavigationStack {
+        MobileProfile(store: store, mid: mention.id)
+          .toolbar { Button("完成", sheetSymbol: "checkmark") { selected = nil } }
+      }
+    }
+  }
+
+  private var mentions: [Int] {
+    var seen = Set<Int>()
+    return prose.runs.compactMap {
+      if case .person(let id) = $0.kind, seen.insert(id).inserted { return id }
+      return nil
+    }
+  }
+}
+
 struct MobileDynamicComposer: View {
   @Bindable var store: Store
   @Bindable var draft: DynamicDraft
@@ -253,7 +427,7 @@ struct MobileDynamicComposer: View {
   @State private var importing = false
   @Environment(\.dismiss) private var dismiss
   var body: some View {
-    NavigationStack {
+    MobileSheetNavigationStack {
       Form {
         if let repost {
           Section("转发") { Text("@" + repost.author + " " + repost.text).lineLimit(4) }
@@ -263,6 +437,7 @@ struct MobileDynamicComposer: View {
             minHeight: 150
           )
           .appGlassEffect(.regular, in: .rect(cornerRadius: AppMetrics.panelRadius))
+          .keyboardDismissButton("dynamic-draft")
           HStack {
             EmojiPicker(api: store.api) {
               draft.emotes[$0.token] = $0
@@ -295,11 +470,11 @@ struct MobileDynamicComposer: View {
         }
       }.navigationTitle(repost == nil ? "发布动态" : "转发动态").navigationBarTitleDisplayMode(.inline)
         .toolbar {
-          ToolbarItem(placement: .topBarLeading) {
-            Button("取消") { dismiss() }.disabled(draft.publishing)
+          ToolbarItem(placement: .duoSheetAction(.topBarLeading)) {
+            Button("取消", sheetSymbol: "xmark") { dismiss() }.disabled(draft.publishing)
           }
           ToolbarItem(placement: .topBarTrailing) {
-            Button(draft.publishing ? "发布中" : "发布") {
+            Button(draft.publishing ? "发布中" : "发布", sheetSymbol: "paperplane") {
               guard let account = store.account else { return }
               Task {
                 if await draft.publish(api: store.api, mid: account.mid, repostID: repost?.id) {
@@ -337,11 +512,11 @@ struct MobileConversationSheet: View {
   let conversation: Conversation
   @Environment(\.dismiss) private var dismiss
   var body: some View {
-    NavigationStack {
+    MobileSheetNavigationStack {
       MobileConversation(store: store, conversation: conversation)
         .toolbar {
           ToolbarItem(placement: .topBarTrailing) {
-            Button("关闭") { dismiss() }.accessibilityLabel("关闭会话")
+            Button("关闭", sheetSymbol: "xmark") { dismiss() }.accessibilityLabel("关闭会话")
           }
         }
     }
@@ -420,6 +595,7 @@ struct MobileConversation: View {
                 .padding(.horizontal, 14).padding(.vertical, 10).frame(minHeight: 44)
                 .appGlassEffect(.regular, in: .rect(cornerRadius: AppMetrics.panelRadius))
                 .accessibilityIdentifier("message-input")
+                .keyboardDismissButton("message-input")
               Button {
                 guard let account = store.account else { return }
                 Task { await inbox.send(api: store.api, account: account) }

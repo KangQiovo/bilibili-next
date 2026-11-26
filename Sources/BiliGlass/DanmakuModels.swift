@@ -219,14 +219,24 @@ struct ProtoReader {
     message = ""
     sendError = nil
   }
-  func send(aid: Int, api: API, player: AVPlayer) async {
+  var canSubmitMessage: Bool {
     let text = message.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !sending, !text.isEmpty, text.count <= 100, cid > 0 else { return }
+    return !sending && !text.isEmpty && text.count <= 100
+  }
+
+  @discardableResult
+  func send(aid: Int, api: API, player: AVPlayer, matchingCID: Int? = nil) async -> Bool {
+    let draft = message
+    let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard canSubmitMessage, aid > 0, cid > 0, matchingCID == nil || matchingCID == cid else { return false }
     let current = token
     let cid = cid
     let mode = mode, color = color, fontSize = fontSize
     let time = player.currentTime().seconds
-    guard time.isFinite else { return }
+    guard time.isFinite else {
+      sendError = "播放时间尚未就绪，请稍后重试。"
+      return false
+    }
     sending = true
     sendError = nil
     defer { if token == current { sending = false } }
@@ -238,8 +248,8 @@ struct ProtoReader {
           "progress": "\(max(0,Int(time*1000)))", "color": "\(color)", "fontsize": "\(fontSize)",
           "pool": "0", "mode": "\(mode)", "rnd": "\(Int64(Date().timeIntervalSince1970*1_000_000))",
         ])
-      guard token == current else { return }
-      message = ""
+      guard token == current else { return false }
+      if message == draft { message = "" }
       if d["visible"] as? Bool != false {
         let item = Danmaku(
             id: d["dmid_str"] as? String ?? UUID().uuidString, time: time, mode: mode, size: fontSize,
@@ -247,7 +257,11 @@ struct ProtoReader {
         localSent.append(item)
         items = Self.merged(items + [item])
       }
-    } catch { if token == current { sendError = error.localizedDescription } }
+      return true
+    } catch {
+      if token == current { sendError = error.localizedDescription }
+      return false
+    }
   }
   nonisolated static func merged(_ source: [Danmaku]) -> [Danmaku] {
     var seen = Set<String>()

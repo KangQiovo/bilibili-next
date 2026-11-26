@@ -187,12 +187,13 @@ struct MobileOfficialWeb: UIViewRepresentable {
 struct MobileWebPage: View {
   @Bindable var store: Store
   let target: WebTarget
+  var closeTitle = "完成"
   @State private var error: String?
   @State private var navigation = MobileWebNavigation()
   @State private var loading = true
   @Environment(\.dismiss) private var dismiss
   var body: some View {
-    NavigationStack {
+    MobileSheetNavigationStack {
       VStack {
         if let error {
           MobileError(text: error) {
@@ -204,7 +205,7 @@ struct MobileWebPage: View {
         MobileOfficialWeb(
           target: target, store: store, error: $error, loading: $loading, navigation: navigation)
       }.navigationTitle(target.title).navigationBarTitleDisplayMode(.inline).toolbar {
-        ToolbarItem(placement: .topBarTrailing) { Button("完成") { dismiss() } }
+        ToolbarItem(placement: .topBarTrailing) { Button(closeTitle, sheetSymbol: "checkmark") { dismiss() } }
         ToolbarItemGroup(placement: .bottomBar) {
           Button {
             navigation.webView?.goBack()
@@ -238,7 +239,7 @@ struct MobileLogin: View {
   @State private var saveMessage: String?
   @Environment(\.dismiss) private var dismiss
   var body: some View {
-    NavigationStack {
+    MobileSheetNavigationStack {
       ScrollView {
         VStack(spacing: 14) {
           Text("使用哔哩哔哩 App 扫码并确认。也可以保存二维码，在哔哩哔哩扫一扫中从相册选择。").font(.callout)
@@ -266,7 +267,7 @@ struct MobileLogin: View {
           }
         }.padding(24)
       }.navigationTitle("登录").navigationBarTitleDisplayMode(.inline).toolbar {
-        Button("关闭") { dismiss() }
+        Button("关闭", sheetSymbol: "xmark") { dismiss() }
       }
       .sheet(isPresented: $web, onDismiss: {
         if !store.loginExpired && store.qrImage == nil { store.refreshQR() }
@@ -311,17 +312,8 @@ struct MobileAccount: View {
     List {
       Section {
         if let account = store.account {
-          NavigationLink {
-            MobileProfile(store: store, mid: account.mid)
-          } label: {
-            HStack(spacing: 14) {
-              MobileAvatar(url: account.face).frame(width: 58, height: 58).clipShape(.circle)
-              VStack(alignment: .leading, spacing: 5) {
-                Text(account.name).font(.title3.bold())
-                Text("UID \(account.mid)").font(.caption).foregroundStyle(.secondary)
-              }
-            }.padding(.vertical, 8)
-          }
+          CreatorBadge(store: store, mid: account.mid, name: account.name, avatar: account.face, size: 58)
+            .padding(.vertical, 8)
         } else {
           Button {
             store.login()
@@ -492,7 +484,7 @@ struct MobileHistory: View {
               .rect(cornerRadius: 10))
             VStack(alignment: .leading, spacing: 7) {
               Text(entry.video.title).lineLimit(2)
-              Text((entry.isLocal ? "本机 · " : "账号 · ") + entry.progressLabel)
+              Text((entry.isLocal ? "本机 | " : "账号 | ") + entry.progressLabel)
                 .font(.caption).foregroundStyle(.secondary)
             }
           }
@@ -542,18 +534,24 @@ struct MobileHistory: View {
 struct MobileProfile: View {
   @Bindable var store: Store
   let mid: Int
+  private struct Lookup: Equatable {
+    let mid: Int
+    let session: UUID
+  }
+  private var lookup: Lookup { Lookup(mid: mid, session: store.api.authenticationGeneration) }
+  @State private var loadedFor: Lookup?
   @State private var profile: Profile?
   @State private var error: String?
-  @State private var changing = false
   @State private var loading = false
   @State private var videos = VideoListModel()
   var body: some View {
     ScrollView {
       VStack(alignment: .leading, spacing: 24) {
-        if let p = profile {
+        if let p = profile, loadedFor == lookup {
           VStack(spacing: 12) {
             MobileAvatar(url: p.face).frame(width: 76, height: 76)
             Text(p.name).font(.title2.bold()).multilineTextAlignment(.center)
+            UIDLabel(mid: p.mid)
             if !p.bio.isEmpty {
               Text(p.bio).font(.callout).foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
@@ -563,10 +561,7 @@ struct MobileProfile: View {
               statistic("粉丝", count: p.fans)
               statistic("投稿", count: p.videos)
             }
-            if mid != store.account?.mid {
-              Button(p.isFollowed ? "已关注" : "关注") { Task { await follow(p) } }
-                .buttonStyle(.appGlassButton).disabled(changing)
-            }
+            PlaybackFollowButton(store: store, mid: mid, compact: false)
           }.frame(maxWidth: .infinity).padding(.vertical, 12)
         }
         if loading { ProgressView("正在加载用户资料").frame(maxWidth: .infinity) }
@@ -587,17 +582,30 @@ struct MobileProfile: View {
             .buttonStyle(.appGlassButton).frame(maxWidth: .infinity)
         }
       }.padding(16)
-    }.navigationTitle(profile?.name ?? "个人主页").navigationBarTitleDisplayMode(.inline)
-      .task(id: mid) {
+    }.modifier(FeedScrollReader()).navigationTitle(loadedFor == lookup ? profile?.name ?? "个人主页" : "个人主页").navigationBarTitleDisplayMode(.inline)
+      .task(id: lookup) {
+        if loadedFor != lookup {
+          loadedFor = lookup
+          profile = nil
+          videos = VideoListModel()
+          error = nil
+          loading = false
+        }
         async let header: () = profile == nil ? loadProfile() : ()
         async let feed: () = videos.loadedAt == nil ? loadVideos(reset: true) : ()
         _ = await (header, feed)
       }
       .refreshable {
+        async let relation: () = refreshRelation()
         async let header: () = loadProfile()
         async let feed: () = loadVideos(reset: true)
-        _ = await (header, feed)
+        _ = await (header, feed, relation)
       }
+  }
+  private func refreshRelation() async {
+    guard let account = store.account, account.mid != mid else { return }
+    let key = CreatorFollowLookup(viewer: account.mid, session: store.api.authenticationGeneration, mid: mid)
+    await store.creatorFollows.refresh(key, store: store)
   }
   private func statistic(_ title: String, count: Int) -> some View {
     VStack(spacing: 4) {
@@ -606,36 +614,41 @@ struct MobileProfile: View {
     }.frame(maxWidth: .infinity)
   }
   private func loadProfile() async {
-    guard !loading else { return }
+    let request = lookup
+    guard loadedFor == request, !loading else { return }
     loading = true
     error = nil
-    defer { loading = false }
+    defer { if loadedFor == request { loading = false } }
     do {
       let result = try await store.api.profile(mid)
       try Task.checkCancellation()
+      guard loadedFor == request else { return }
       profile = result
-    } catch { if !(error is CancellationError) { self.error = error.localizedDescription } }
+    } catch {
+      if loadedFor == request, !(error is CancellationError) { self.error = error.localizedDescription }
+    }
   }
   private func loadVideos(reset: Bool = false) async {
     await videos.load(reset: reset) { page in try await store.api.profileVideos(mid, page: page) }
   }
-  private func follow(_ profile: Profile) async {
-    guard store.account != nil else {
-      store.login()
-      return
-    }
-    guard !changing else { return }
-    changing = true
-    error = nil
-    defer { changing = false }
-    do {
-      _ = try await store.api.post(
-        "/x/relation/modify",
-        ["fid": String(mid), "act": profile.isFollowed ? "2" : "1", "re_src": "11"])
-      self.profile?.isFollowed.toggle()
-    } catch { self.error = error.localizedDescription }
+}
+private struct DuoBarSettings: View {
+  @AppStorage(DuoBarPage.playback.rawValue) private var playbackPlacement = DuoBarPlacement.side
+  @AppStorage(DuoBarPage.other.rawValue) private var otherPlacement = DuoBarPlacement.side
+
+  var body: some View {
+    picker("Duo 播放页栏位", selection: $playbackPlacement, identifier: "duo-playback-bar-placement")
+    picker("Duo 其他页面栏位", selection: $otherPlacement, identifier: "duo-other-bar-placement")
+  }
+
+  private func picker(_ label: LocalizedStringKey, selection: Binding<DuoBarPlacement>, identifier: String) -> some View {
+    Picker(label, selection: selection) {
+      Text("顶部横栏").tag(DuoBarPlacement.top)
+      Text("侧边竖栏").tag(DuoBarPlacement.side)
+    }.pickerStyle(.menu).accessibilityIdentifier(identifier)
   }
 }
+
 struct MobileSettings: View {
   @AppStorage("interfaceAnimations") private var interfaceAnimations = true
   @Bindable var store: Store
@@ -648,7 +661,9 @@ struct MobileSettings: View {
   @AppStorage("showRelatedVideos") private var showRelatedVideos = true
   @AppStorage("recommendationBlockedKeywords") private var blockedKeywords = ""
   @AppStorage("continuePlaybackOnReturn") private var continuePlaybackOnReturn = true
-  @AppStorage("mobileHomeColumns") private var homeColumns = 0
+  @AppStorage("displayCreatorUID") private var displayUID = true
+  @AppStorage("offerURLRepairs") private var repairs = true
+  @AppStorage("replyLinkAction") private var linkAction = ReplyLinkAction.ask
   @AppStorage("rememberPosition") private var remember = true
   @AppStorage("syncWatchHistory") private var sync = true
   @AppStorage("videoThreads") private var threads = 4
@@ -668,6 +683,7 @@ struct MobileSettings: View {
   var body: some View {
     Form {
       Section("外观") {
+        if DuoDevice.isSupported { DuoBarSettings() }
         Toggle("界面动画", isOn: $interfaceAnimations)
         Picker("颜色模式", selection: $appearance) {
           Text("跟随系统").tag("system")
@@ -678,61 +694,54 @@ struct MobileSettings: View {
       Section("首页与导航") {
         BrowsePreferenceFields()
         RecommendationKeywordField(keywords: $blockedKeywords)
-        Picker("视频列表布局", selection: $homeColumns) {
-          Text("自动").tag(0)
-          Text("单列").tag(1)
-          Text("双列").tag(2)
-        }.accessibilityIdentifier("video-list-columns")
+        MobileFeedPreferences()
+        Toggle("显示 UID", isOn: $displayUID).accessibilityIdentifier("display-creator-uid")
       }
-      Section("设置迁移") { SettingsTransferButtons() }
+      Section("评论") {
+        Picker("点击评论链接", selection: $linkAction) {
+          ForEach(ReplyLinkAction.allCases) { action in Text(action.title).tag(action) }
+        }.accessibilityIdentifier("reply-link-policy")
+        Toggle("识别被打断的网址", isOn: $repairs)
+      }
       Section("播放") {
         Picker("首选编码", selection: $codec) {
           ForEach(VideoCodecPreference.allCases) { Text($0.title).tag($0.rawValue) }
         }
-        Text("同一画质优先使用所选编码；没有对应流或播放失败时自动回退。AV1 需要设备硬件支持。下次打开视频或切换画质生效。")
-          .font(.caption).foregroundStyle(.secondary)
-        Text(VideoCodecPreference.hardwareDecodeSummary + "具体解码方式由系统播放器选择。")
-          .font(.caption).foregroundStyle(.secondary)
+        .settingDescription("同一画质优先使用所选编码。缺少对应视频流或播放失败时会自动回退。AV1 需要硬件支持。下次打开视频或切换画质生效。\n" + VideoCodecPreference.hardwareDecodeSummary + "具体解码方式由系统播放器选择。")
         Toggle("自动播放", isOn: $autoPlay)
         Toggle("返回时继续小窗播放", isOn: $continuePlaybackOnReturn)
           .accessibilityIdentifier("continue-playback-on-return")
-        Text("关闭后，收起播放页或切换侧栏页面会停止当前视频。退出全屏仍返回播放页。")
-          .font(.caption).foregroundStyle(.secondary)
+          .settingDescription("关闭后，收起播放页或切换侧栏页面会停止当前视频。退出全屏仍返回播放页。")
         Toggle("后台播放", isOn: $backgroundPlayback)
           .onChange(of: backgroundPlayback) { store.updateBackgroundPlayback() }
         Toggle("离开应用时自动画中画", isOn: $automaticPiP)
           .accessibilityIdentifier("automatic-picture-in-picture")
+          .settingDescription("关闭后仍可在播放器菜单中手动打开画中画。后台音频由「后台播放」单独控制。")
         Toggle("显示相关推荐", isOn: $showRelatedVideos)
-        Text("关闭后仍可在播放器菜单中手动打开画中画；后台播放开关单独控制后台音频。")
-          .font(.caption).foregroundStyle(.secondary)
         Toggle("分 P 自动连播", isOn: $autoParts)
+          .settingDescription("按当前视频的分 P 顺序播放。单集循环优先于连播。")
         Toggle("合集与播放列表自动连播", isOn: $autoNext)
-        Text("分 P 按当前视频顺序播放；最后一 P 结束后，仅在开启合集连播时进入下一个视频。单集循环优先于连播。")
-          .font(.caption).foregroundStyle(.secondary)
+          .settingDescription("当前视频的最后一 P 结束后，进入合集或播放列表中的下一个视频。")
         Toggle("记住观看位置", isOn: $remember)
         Toggle("同步观看进度到账号", isOn: $sync)
         Stepper("视频加载并发：\(threads)", value: $threads, in: 1...32)
-        Text("此值为并发上限。起播及切换画质先使用最多 4 路，出画后按传输情况逐步增加。")
-          .font(.caption).foregroundStyle(.secondary)
+          .settingDescription("此值为并发上限。起播及切换画质先使用最多 4 路，出画后按传输情况逐步增加。")
         VStack(alignment: .leading) {
           Text("前向缓冲：\(Int(buffer)) 秒")
           Slider(value: $buffer, in: 5...120, step: 5)
         }
       }
-      Section {
+      Section("预读") {
         Toggle("持续预读到片尾", isOn: $preload)
+          .settingDescription("与电脑版共用 CDN 自动择优、备用源、并发分块、断线恢复与磁盘预读。预读会增加流量和存储占用，打开新视频或切换清晰度后生效。")
         Stepper("临时缓存上限：\(disk) GB", value: $disk, in: 1...32)
-      } header: {
-        Text("预读")
-      } footer: {
-        Text("与电脑版共用 CDN 自动择优、备用源、并发分块、断线恢复与磁盘预读。预读会增加流量和存储占用，新的视频或清晰度生效。")
       }
       Section("下载") {
         Stepper("每个下载的连接数：\(downloadThreads)", value: $downloadThreads, in: 1...32)
+          .settingDescription("下载使用与电脑版相同的并发传输、分块校验和断点恢复。")
         Stepper("同时下载任务：\(downloadTasks)", value: $downloadTasks, in: 1...3)
+          .settingDescription("下载任务在前台运行。系统挂起应用后，任务可能暂停。")
         Toggle("同时保存弹幕", isOn: $downloadDanmaku)
-        Text("并发、分块校验与断点恢复使用电脑版逻辑；当前任务在前台运行，系统挂起后不保证继续。")
-          .font(.caption).foregroundStyle(.secondary)
       }
       Section("弹幕") {
         Toggle("显示弹幕", isOn: $danmaku)
@@ -750,29 +759,26 @@ struct MobileSettings: View {
         }
         NavigationLink("过滤与滚动设置") { MobileDanmakuSettings(presentedAsSheet: false) }
       }
+      Section("迁移") { SettingsTransferButtons() }
       Section("本机数据") {
-        Button("清理封面缓存") {
-          Task {
-            await ThumbnailCache.shared.clear()
-            cacheNotice = "已清理封面缓存"
+        VStack(alignment: .leading, spacing: 5) {
+          Button("清理封面缓存") {
+            Task {
+              await ThumbnailCache.shared.clear()
+              cacheNotice = "已清理封面缓存"
+            }
+          }
+          if let cacheNotice {
+            Text(cacheNotice).font(.caption).foregroundStyle(.secondary)
           }
         }
         Button("清空本机观看记录", role: .destructive) { clearHistory = true }
-        if let cacheNotice { Text(cacheNotice).foregroundStyle(.secondary) }
       }
-      Section("关于") {
-        LabeledContent("版本", value: "\(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.1.0") · iOS 开发预览")
-        Text("面向个人学习与研究，与哔哩哔哩官方无任何关联，未获得官方授权或背书。当前为开发预览版本，源码保留 MIT 授权范围。").font(.footnote)
-          .foregroundStyle(.secondary)
-        Link("项目主页与版本下载", destination: URL(string: "https://github.com/wzk112/Bilibili-NEXT")!)
-        NavigationLink("更新日志") { MobileChangelog() }
-        NavigationLink("开源许可") {
-          ScrollView {
-            Text(licenses).font(.caption.monospaced()).textSelection(.enabled).padding()
-          }.navigationTitle("开源许可")
-        }
+      Section {
+        NavigationLink("关于") { MobileAbout() }
+          .accessibilityIdentifier("settings-about")
       }
-    }.navigationTitle("设置").confirmationDialog(
+    }.navigationTitle("设置").modifier(DuoToolbarOrientation()).confirmationDialog(
       "清空本机观看记录？", isPresented: $clearHistory, titleVisibility: .visible
     ) {
       Button("清空", role: .destructive) {
@@ -783,6 +789,49 @@ struct MobileSettings: View {
       Text("不会删除账号历史。")
     }
   }
+}
+
+private struct MobileAbout: View {
+  var body: some View {
+    List {
+      Section {
+        LabeledContent("版本", value: versionLabel)
+          .accessibilityIdentifier("about-version")
+        projectLink("原项目 | wzk112", name: "Bilibili-NEXT", repository: "wzk112/Bilibili-NEXT")
+          .accessibilityIdentifier("about-upstream-project")
+        projectLink("二改项目 | KangQiovo", name: "bilibili-next", repository: "KangQiovo/bilibili-next")
+          .accessibilityIdentifier("about-local-project")
+        NavigationLink("更新日志") { MobileChangelog() }
+          .accessibilityIdentifier("about-changelog")
+        NavigationLink("开源许可") {
+          ScrollView {
+            Text(licenses).font(.caption.monospaced()).textSelection(.enabled).padding()
+          }.navigationTitle("开源许可")
+        }.accessibilityIdentifier("about-licenses")
+        NavigationLink("声明") { MobileProjectStatement() }
+          .accessibilityIdentifier("about-statement")
+      }
+    }
+    .navigationTitle("关于").navigationBarTitleDisplayMode(.inline)
+  }
+
+  private var versionLabel: String {
+    let bundle = Bundle.main
+    let version = bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
+    guard let build = bundle.object(forInfoDictionaryKey: "CFBundleVersion") as? String else { return version }
+    return "\(version)（build \(build)）"
+  }
+
+  private func projectLink(_ attribution: String, name: String, repository: String) -> some View {
+    Link(destination: URL(string: "https://github.com")!.appendingPathComponent(repository)) {
+      LabeledContent {
+        Text(verbatim: name).foregroundStyle(.tint)
+      } label: {
+        Text(verbatim: attribution).foregroundStyle(.primary)
+      }
+    }
+  }
+
   private var licenses: String {
     ["LICENSE", "BiliKit-LICENSE", "THIRD_PARTY"].compactMap { name in
       Bundle.main.url(forResource: name, withExtension: name == "THIRD_PARTY" ? "md" : "txt")
@@ -792,26 +841,67 @@ struct MobileSettings: View {
 }
 
 private struct MobileChangelog: View {
-  @State private var lines: [String] = []
   var body: some View {
-    ScrollView {
-      VStack(alignment: .leading, spacing: 12) {
-        ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
-          if line.hasPrefix("## ") {
-            Text(String(line.dropFirst(3))).font(.title3.bold()).padding(.top, 12)
-          } else if line.hasPrefix("# ") {
-            Text(String(line.dropFirst(2))).font(.title.bold())
-          } else if line.hasPrefix("- ") {
-            HStack(alignment: .top, spacing: 8) { Text("•"); Text(String(line.dropFirst(2))) }
-          } else if !line.isEmpty { Text(line).foregroundStyle(.secondary) }
-        }
-      }.frame(maxWidth: 840, alignment: .leading).padding(20).frame(maxWidth: .infinity)
-        .textSelection(.enabled)
-    }.navigationTitle("更新日志").navigationBarTitleDisplayMode(.inline)
-      .task {
-        let text = Bundle.main.url(forResource: "CHANGELOG", withExtension: "md")
-          .flatMap { try? String(contentsOf: $0, encoding: .utf8) } ?? "暂时无法读取更新日志。"
-        lines = text.components(separatedBy: .newlines)
+    List {
+      Section {
+        LabeledContent("本次版本", value: "0.2.0（build 20）")
+        LabeledContent("上一版本", value: "0.1.7（build 17）")
       }
+      changes("推荐、动态与观看记录") {
+        Text("首页标题和 Tab 的毛玻璃区域上方增加间距，Duo 竖屏继续把状态信息放在标题同一行。")
+        Text("首页卡片可以滚动到底部导航和迷你播放器背后，关闭迷你播放器后可继续在原位置浏览。")
+        Text("在首页或动态顶部下拉，系统转圈会显示刷新进度，一次下拉只刷新一次。在「设置 → 首页与导航」关闭「信息流下拉刷新」后，仍可以点刷新按钮。")
+        Text("点首页「分区」默认打开直播。Duo 开合或旋转时，会保留当前选中的二级栏目和已加载的卡片。")
+        Text("长按推荐视频可选择「不感兴趣」或减少某位 UP 主的推荐，也可在设置中按标题和 UP 主名称屏蔽关键词。动态页新增「只看视频」筛选。双指调整卡片大小后仍留在动态，可继续滚动或点视频卡播放。")
+        Text("修复推荐卡长按菜单可见却点不动的问题。转发动态的视频卡会显示原 UP 主，播放量也能识别数字字符串和「万」「亿」等缩写。")
+        Text("观看记录支持按标题、UP 主或 BV 号搜索，可只看未看完的视频，也可以移除单条本机记录。")
+      }
+      changes("播放选项") {
+        Text("在 Duo 外屏或展开内屏的播放页，点三条滑杆图标打开「播放选项」。主菜单显示「清晰度」「弹幕」「倍速」「播放详情」。前三项展开后，当前设置旁有勾。点带波形图标的「播放详情」可查看视频流与播放诊断。")
+        Text("画质偏好只在手动选择时更新。遇到低画质片源或自动重试后，再打开其他视频仍会优先使用之前选择的画质。")
+        Text("自动画中画和相关推荐可以分别开关。系统「正在播放」会随视频更新封面，供灵动岛和锁屏播放器显示。连续加载失败后，回到前台或继续播放都可以为同一视频重新加载封面。")
+        Text("修复了弹幕重复排布，以及恢复观看进度时偶尔将暂停状态计为播放进度的问题。")
+      }
+      changes("横屏与 Duo") {
+        Text("查看图片时，关闭和分享会放在同一栏。竖栏上的勾号和横栏上的「完成」都能返回原处。视频评论图片跟随播放页设置，动态与私信图片跟随其他页面设置。")
+        Text("全屏半折时，点左半屏或右半屏可把进度条、播放键和工具栏立即移到手边。两侧空间接近时，控件随横屏方向换侧。打开评论后，进度条留在视频一侧。")
+        Text("横屏详情页的进度条位于工具栏上方。播放、清晰度、弹幕靠左，倍速、更多、全屏靠右。半折时两组按钮贴齐折痕左侧播放器的两端；全屏时清晰度、弹幕和倍速靠左，更多、评论和退出全屏靠右。空间不足时按钮紧排。")
+        Text("折叠外屏轻点画面即可隐藏顶部控件。视频保持顶边对齐和原始比例，画面上部的横向分割线已移除。")
+        Text("Duo 竖向全屏播放时，只有系统报告上、下两个可用区域才显示座椅控制台。上方播放视频，下方放置大按键。中央一行均匀排列后退十秒、播放或暂停、前进十秒。点按或上下拖动左侧太阳条调亮度，右侧扬声器条调系统音量。长按会加粗中间的条形轨道，松手时回弹。图标、百分比和按钮外框留在原位。齿轮设置在控制台左上角。")
+        Text("在 Duo 内屏和外屏之间切换时，页面随窗口重新排布，并以系统材质短暂模糊过渡。开启「减少动态效果」时会直接切换。")
+        Text("横屏保留普通播放控件和详情区原位弹幕输入框。弹幕框采用粉色圆边，点入时描边变粗，旁边可以收起键盘。")
+        Text("在普通播放页写弹幕时，如果键盘弹出后仍能看清输入框，简介或评论就停在当前阅读位置。输入框被挡住时，页面只滚动到刚好能输入的位置。收起键盘会恢复原来的阅读位置，输入期间手动滚动过则保留新位置。")
+        Text("座椅控制台的写弹幕图标与同排图标同色，弹幕开关用实心和空心区分状态。点底部的写弹幕图标，输入框在折痕上沿展开，下半屏留给系统键盘。视频优先保持原尺寸上移，空间不足时等比缩小。收起后恢复原窗口。其他形态下写弹幕时视频保持原有大小。纸飞机用于发送，键盘向下图标用于收起并保留草稿。双气泡打开评论。")
+        Text("全屏时点锁头可锁定触控。其余控件立即收起，锁图标在三秒后隐藏。单击画面可再次显示锁图标，点图标解锁。暂停时也可以这样操作。")
+        Text("座椅态下，收起或锁定控制面板后，下半屏立即显示视频倒影。重新打开面板时收起倒影，暂停后保留当前帧。倒影增加了轻微的雾面效果，继续使用原有取样分辨率。")
+      }
+      changes("设置与显示") {
+        Text("功能说明和对应控件放在同一项里，上下留出间距，方便分辨。设置末尾按「迁移」「本机数据」「关于」排列。在「迁移」中可将偏好导出为 JSON 文件，再到另一台设备导入。")
+        Text("搜索、评论、弹幕、私信等输入框旁新增收起键盘按钮。输入一半时也可以关闭键盘，草稿和筛选词会保留。")
+        Text("界面中并列信息之间改用竖线（|）。在「关于」里可查看构建号、打开原项目或二改项目，也可通过末项「声明」了解二改来源。")
+      }
+    }
+    .navigationTitle("更新日志").navigationBarTitleDisplayMode(.inline)
+  }
+
+  private func changes(_ title: LocalizedStringKey, @ViewBuilder content: () -> some View) -> some View {
+    Section(title) {
+      VStack(alignment: .leading, spacing: 10, content: content)
+        .fixedSize(horizontal: false, vertical: true)
+    }
+  }
+}
+
+private struct MobileProjectStatement: View {
+  var body: some View {
+    List {
+      Section("关于本应用") {
+        Text("Bilibili NEXT 是供个人学习与研究的非官方客户端。哔哩哔哩与本项目无隶属关系，亦未授权或背书。")
+      }
+      Section("开源与署名") {
+        Text("原项目由 wzk112 维护，本版本由 KangQiovo 在其基础上修改。项目源码采用 MIT 许可，完整条款与第三方组件署名可在「开源许可」中查看。")
+      }
+    }
+    .navigationTitle("声明").navigationBarTitleDisplayMode(.inline)
   }
 }

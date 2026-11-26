@@ -18,7 +18,7 @@ struct SearchUser: Identifiable {
   let bio: String
   let fans: Int
   static func parse(_ raw: [String: Any]) -> Self? {
-    guard let mid = raw["mid"] as? Int else { return nil }
+    guard let mid = CreatorIdentity.number(raw["mid"]) else { return nil }
     return Self(id: mid, name: raw["uname"] as? String ?? "用户", face: raw["upic"] as? String ?? "",
       bio: raw["usign"] as? String ?? "", fans: raw["fans"] as? Int ?? 0)
   }
